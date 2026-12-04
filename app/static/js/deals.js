@@ -70,7 +70,7 @@ function dealCard(d, q, m) {
     ${(d.conditions || []).map(c => `<div class="cond">• ${esc(c)}</div>`).join("")}
     <div class="dfoot"><a href="${esc(d.url)}" target="_blank">газетка, стр. ${d.page} ↗</a>
       ${d.reminded ? `<span class="muted">🔔 напоминание стоит</span>`
-        : `<button class="chip" data-remind="${esc(d.key)}" data-q="${esc(q)}" title="сообщение в Избранное Telegram накануне начала акции">🔔 напомнить</button>`}</div>
+        : `<button class="chip" data-remind="${esc(d.key)}" data-q="${esc(q)}" title="сообщение в Telegram (${esc(DEALS?.telegram?.chat || "Избранное")}) накануне начала акции">🔔 напомнить</button>`}</div>
   </div>`;
 }
 const dealGrid = (deals, q) => { const m = mine(q); return `<div class="dgrid">${deals.map(d => dealCard(d, q, m)).join("")}</div>`; };
@@ -98,7 +98,7 @@ async function renderDeals() {
     <div class="updbox">
       <span class="big">Газетки ${name}: <b>${X.flyers.length}</b> · обновлены ${X.updated ? dtf(X.updated.slice(0, 16)) : "ещё не скачивались"}</span>
       <button class="btn" data-dupdate="1">Обновить газетки</button>
-      <span class="muted">${tg.ready ? `🔔 напоминать в Избранное Telegram накануне акции в
+      <span class="muted">${tg.ready ? `🔔 напоминать в Telegram (${esc(tg.chat)}) накануне акции в
           <input type="time" id="rat" value="${esc(tg.remind_at)}"> <button class="chip" data-rat="1">сохранить</button>`
         : `🔕 напоминания в Telegram — после первого входа: ${cmd("python budget.py telegram")}`}</span>
     </div>

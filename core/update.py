@@ -274,10 +274,14 @@ def step_deals(con):
         summary += f"; не скачалось: {'; '.join(r['errors'])}"
     if r["reminded"]:
         summary += f", напоминаний поставлено: {r['reminded']}"
+    if r.get("parse"):  # самопроверка: цены разошлись с ценой за кг, нет цен — формат газетки мог поменяться
+        summary += f"; разбор газеток, похоже, сломался — нужна доработка: {', '.join(r['parse'])}"
+    if r.get("alert_error"):
+        summary += f"; уведомление в Telegram не отправилось: {r['alert_error']}"
     if r["upcoming"] and not r["telegram"]["ready"]:
         raise Skip(summary + f" — напомнить можно о {r['upcoming']}, но нужен вход в Telegram",
                    "python budget.py telegram", warn=True)
-    return "ok", summary
+    return ("warn" if r.get("parse") else "ok"), summary
 
 
 def last_backup():

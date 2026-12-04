@@ -59,3 +59,20 @@ def test_two_different_registrations_in_a_row_are_not_a_retry(tmp_path, monkeypa
     con = db.connect()
     status = dict(con.execute("SELECT id, status FROM purchases").fetchall())
     assert status == {"email:p24:1": None, "email:p24:2": None, "email:p24:3": "doubt"}
+
+
+def test_partial_refund_found_by_allegro_mail(tmp_path, monkeypatch):
+    """Вернули часть цены (или товар без доставки): сумма не равна ни заказу, ни товару, заказов магазина несколько —
+    исходную покупку называет письмо Allegro «Zwrot 45,00 zł za zakup …, w tym: <товар>»."""
+    from core import db
+    monkeypatch.setattr(db, "DB", tmp_path / "t.db")
+    con = db.connect()
+    for pid, date, name, total in (("email:allegro:1", "2030-03-01T10:00:00", "Lampka biurkowa testowa", 120.0),
+                                   ("email:allegro:2", "2030-03-02T10:00:00", "Kubek testowy", 40.0)):
+        db.save_purchase(con, {"id": pid, "source": "email", "date": date, "merchant": "Allegro", "total": total},
+                         [{"name": name, "qty": 1, "unit_price": total, "amount": total}])
+    con.execute("INSERT INTO emails (uid, date, domain, subject) VALUES (1, '2030-03-04T01:05', 'allegro.pl', ?)",
+                ("Zwrot 45,00 zł za zakup 1 przedmiotu w tym: Lampka biurkowa testowa",))
+    t = {"amount": 45.0, "date": "2030-03-06", "merchant": None}
+    assert R.refund_origin(con, t, "Allegro") == {"id": "email:allegro:1", "item": "Lampka biurkowa testowa"}
+    assert R.refund_origin(con, {**t, "amount": 25.0}, "Allegro") is None  # письма на эту сумму нет — не угадываем

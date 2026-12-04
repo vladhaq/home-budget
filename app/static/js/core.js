@@ -3,7 +3,8 @@
 const MONTHS = LANG === "en"
   ? ["January","February","March","April","May","June","July","August","September","October","November","December"]
   : ["январь","февраль","март","апрель","май","июнь","июль","август","сентябрь","октябрь","ноябрь","декабрь"];
-const SOURCES = {lidl: "Lidl Plus", kaufland: "Kaufland", biedronka: "Biedronka", photo: "фото чека", email: "почта", bank: "банк (без чека)"};
+const SOURCES = {lidl: "Lidl Plus", kaufland: "Kaufland", biedronka: "Biedronka", photo: "фото чека", email: "почта", bank: "банк (без чека)",
+                 hold: "банк, блокада"};
 const zl = x => (x ?? 0).toLocaleString(LOC, {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " zł";
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const monthName = m => MONTHS[+m.slice(5) - 1] + " " + m.slice(0, 4);
@@ -167,6 +168,7 @@ const promptBox = o => modal({...o, value: o.value ?? ""});
 const IND = {};
 function placeIndicators() {  // «бегунок» под выбранной вкладкой переезжает с прошлого места
   for (const tb of document.querySelectorAll(".tabs[data-key]")) {
+    translateTree(tb);  // английские подписи шире: мерить после перевода (наблюдатель переводит позже, бегунок съезжал)
     const on = tb.querySelector("button.on");
     let ind = tb.querySelector(".ind");
     if (!ind) { ind = document.createElement("span"); ind.className = "ind"; tb.prepend(ind); }
@@ -286,6 +288,9 @@ const sortedCats = () => Object.values(CAT).sort((a, b) => a.path.localeCompare(
 
 // ctx: filter | same (все такие) | item (позиция в чеке) | move (перенос категории)
 function catPick(current, ctx, data = {}) {
+  // блокады в банке сервер считает каждый раз заново: категорию не поменять, строка уходит сама
+  if (data.pid === "hold" || ctx === "same" && D.purchases.some(p => p.source === "hold" && p.items.some(it => it.name === data.name)))
+    return `<span class="src" title="уходит сама, когда банк проведёт операции">${esc(catLabel(current))}</span>`;
   const key = pendKey(ctx, data);
   const p = key && PENDING.get(key);
   const shown = p ? p.cat : current;

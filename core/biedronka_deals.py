@@ -512,12 +512,12 @@ def deals_of(flyer: dict, slug: str):
 
 def search(index: dict, query: str, include_past=False) -> list[dict]:
     M = L()
-    tokens = [t for t in M.fold(query).split() if len(t) > 2 or t.isdigit()]
+    tokens = M.search_tokens(query)
     if not tokens or not index:
         return []
 
     def matches(text):
-        words = re.findall(r"\w+", M.fold(text))
+        words = M.search_words(text)
         return all(any(M.word_matches(w, t) for w in words) for t in tokens)
 
     seen = {}
@@ -555,10 +555,10 @@ def previous_price(d: dict):
 
 def find_history(query: str) -> dict:
     M = L()
-    tokens = [t for t in M.fold(query).split() if len(t) > 2 or t.isdigit()]
+    tokens = M.search_tokens(query)
     out = {}
     for key, rows in load_json(HISTORY, {}).items():
-        words = re.findall(r"\w+", key)
+        words = M.search_words(key)
         if tokens and all(any(M.word_matches(w, t) for w in words) for t in tokens):
             out[key] = sorted(rows, key=lambda r: r["start"])
     return out

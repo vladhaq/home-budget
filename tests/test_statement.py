@@ -258,3 +258,34 @@ def test_balance_available_minus_blocked():
     assert enablebanking.balance(bal(ITBD=100, ITAV=2100)) == {"amount": 100.0, "booked": 100.0, "blocked": 0.0}
     assert enablebanking.balance(bal(CLBD=50)) == {"amount": 50.0, "booked": 50.0, "blocked": 0.0}
     assert enablebanking.balance([]) is None
+
+
+def test_holds_minus_receipts_waiting_for_bank():
+    """Блокады в тратах: сумма блокад минус чеки, оплаченные не наличными и ещё не найденные в выписке
+    (они уже в тратах). Наличные, уже сверенные, оплаченные другой картой, после загрузки выписки и старые — не в счёт."""
+    from app import server
+    from core import categories, db
+    from core.analytics import holds
+    con = db.connect()
+    categories.seed(con)
+    db.set_meta(con, "bank_balance:abcd1234", json.dumps({"amount": 100.0, "booked": 300.0, "blocked": 200.0,
+                                                           "date": "2030-03-10"}))
+    db.set_meta(con, "bank_syncs", json.dumps(["2030-03-09T08:00:00", "2030-03-10T08:00:00"]))
+
+    def buy(pid, date, total, pay="card", note=None, bt=None):
+        db.save_purchase(con, {"id": pid, "source": "lidl", "date": date, "merchant": "Sklep", "total": total,
+                               "payment_method": pay}, [{"name": "Towar", "amount": total}])
+        con.execute("UPDATE purchases SET note = ?, bank_tx_id = ? WHERE id = ?", (note, bt, pid))
+    buy("waiting", "2030-03-09T18:00:00", 50.0)
+    buy("cash", "2030-03-09T19:00:00", 20.0, pay="cash")
+    buy("paired", "2030-03-08T10:00:00", 30.0, bt="abcd1234:O;1")
+    buy("other_card", "2030-03-09T11:00:00", 15.0, note="оплачено: картой •0000 — не со счёта PKO")
+    buy("after_sync", "2030-03-10T09:00:00", 12.0)
+    buy("old", "2030-02-01T12:00:00", 40.0)
+    h = holds(con)
+    assert h["amount"] == 150.0 and [w["id"] for w in h["waiting"]] == ["waiting"] and h["date"] == "2030-03-10T08:00:00"
+    p = server._hold_purchase(con)
+    assert p["total"] == 150.0 and p["items"][0]["cat"] == categories.key_ids(con)["hold"]
+    assert p["note"] == "заблокировано 200,00 zł, из них уже в списке чеками 50,00 zł (Sklep 09.03)"
+    buy("covers_rest", "2030-03-10T07:00:00", 150.0)  # чеки покрывают все блокады — строки нет
+    assert holds(con) is None and server._hold_purchase(con) is None

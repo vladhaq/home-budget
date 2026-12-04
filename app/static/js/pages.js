@@ -197,7 +197,8 @@ const BANK_TYPES = [
   {key: "income", label: "доход", color: "--c-green"}, {key: "receipts", label: "по чекам", color: "--c-blue"},
   {key: "cash", label: "наличными (чек)", color: "--c-violet"}, {key: "bank_only", label: "только выписка", color: "--c-orange"},
   {key: "other", label: "другой картой", color: "--c-gray"}, {key: "transfers", label: "перевод / банкомат", color: "--text-2"},
-  {key: "atm", label: "банкомат", color: "--text-2"}];  // atm — только для подписи в списке, своего столбца на графике нет
+  {key: "atm", label: "банкомат", color: "--text-2"},  // atm и hold — только для подписи в списке, своего столбца на графике нет
+  {key: "hold", label: "блокада", color: "--c-red"}];
 // ячейки таблицы по месяцам: какие виды операций в них входят
 const BANK_CELLS = {
   income: {label: "доходы", kinds: ["income"]}, pko: {label: "расходы PKO", kinds: ["receipts", "bank_only"]},
@@ -207,7 +208,7 @@ const BANK_CELLS = {
   net: {label: "доходы − расходы PKO", kinds: ["income", "receipts", "bank_only"], net: true}};
 const cellBtn = (m, key, v, cls = "") =>
   `<td class="n ${cls}"><button class="cellbtn" data-bcell="${key}" data-bm="${m}" title="показать операции">${zl(v)}</button></td>`;
-S.bankShow = new Set(["income", "receipts", "cash", "bank_only", "other"]);
+S.bankShow = new Set(["income", "receipts", "cash", "bank_only", "other", "hold", "transfers"]);
 S.bankMonth = null; S.bankCell = null;
 const isExp = it => !(it.cat != null && CAT[it.cat] && CAT[it.cat].kind !== "expense");
 const isAtm = it => it.cat != null && CAT[it.cat] && CAT[it.cat].key === "transfer.atm";
@@ -216,7 +217,7 @@ function bankRows() {
   const rows = [];
   for (const p of D.purchases) {
     const exp = p.items.filter(isExp), tr = p.items.filter(it => !isExp(it));
-    const type = p.source === "bank" ? "bank_only" : p.pay === "cash" ? "cash" : p.bt ? "receipts" : "other";
+    const type = p.source === "bank" ? "bank_only" : p.source === "hold" ? "hold" : p.pay === "cash" ? "cash" : p.bt ? "receipts" : "other";
     if (exp.length) rows.push({type, date: p.date, p, items: exp, amount: exp.reduce((s, it) => s + net(it), 0)});
     for (const [atm, part] of [[true, tr.filter(isAtm)], [false, tr.filter(it => !isAtm(it))]])
       if (part.length) rows.push({type: "transfers", atm, date: p.date, p, items: part, amount: part.reduce((s, it) => s + net(it), 0)});
@@ -313,7 +314,7 @@ function bankDetail(r, key) {
         ${p.orig_total != null ? `<div class="muted">в чеке ${zl(p.orig_total)}, списано ${zl(p.total)}</div>` : ""}
         ${refundInfo(p)}${pnote(p) ? `<div class="warn" style="font-size:.8em">${esc(pnote(p))}</div>` : ""}</td>
       <td>${b ? `${esc(bankType(b.type))} · ${ddmmyy(b.date)}<div class="muted">${esc([b.who, b.desc].filter(Boolean).join(" · "))}</div>`
-        : `<span class="muted">${p.pay === "cash" ? "наличные" : "нет в выписке PKO"}</span>`}</td>
+        : `<span class="muted">${p.pay === "cash" ? "наличные" : p.source === "hold" ? "блокада, ещё не проведена" : "нет в выписке PKO"}</span>`}</td>
       ${p.source === "bank" ? `<td>${nearby(p)}</td>` : ""}</tr></table>
     <table class="occt" style="margin-top:6px"><tr><th>позиция</th><th>категория</th><th class="n">сумма</th></tr>` +
     r.items.map(it => `<tr class="${PENDING.has(`item|${p.id}|${it.line}`) ? "pending" : ""}"><td>${esc(it.name)}${noteHtml(it)}</td>
