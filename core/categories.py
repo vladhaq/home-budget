@@ -41,6 +41,7 @@ TREE = [
     ("finance", "Финансы", "expense", [("finance.bank", "Банк и комиссии"), ("finance.taxes", "Налоги и сборы")]),
     ("other", "Прочее", "expense", [
         ("other.deposit", "Залог за тару"), ("other.delivery", "Доставка и почта"), ("other.cash", "Наличные без чека")]),
+    ("hold", "Блокады в банке", "expense", []),  # строка «ещё не проведено банком» (analytics.holds), сама уходит
     ("income", "Доходы", "income", [
         ("income.salary", "Зарплата"), ("income.side", "Подработка"), ("income.scholarship", "Стипендия"),
         ("income.cash", "Наличные"), ("income.other", "Прочие доходы")]),
@@ -114,6 +115,12 @@ KEYWORDS = [
                          r"|frytkownic|ekspres do kaw|robot (kuchen|sprzat)|suszarka do wlos|nawilzacz|grzejnik"),
     ("home.repair", r"uszczelk|wentylator|nawiewnik|deska sedesow|regulator obrot|wago|zlaczk|szybkozlaczk|tester napiec|przewod przylacz"
                    r"|tasma dwustron|izopropyl|filtr .*antyalerg|podkladki filc"),
+    # посуда — раньше ремонта: «Gałka do pokrywki z silikonu» — ручка крышки, а не герметик
+    ("home.furniture", r"pokryw|garn(ek|k)|patelni|rondel"),
+    # герметики и инструмент: «Silikon sanitarny», «Pistolet do kartuszy», «Zestaw bitów»;
+    # «silikonowa forma» (посуда) — не сюда
+    ("home.repair", r"silikon(?!ow)|kartusz|\btytan\b|\bakryl|pianka montaz|zestaw bit|\bbit(y|ow)\b|udarow|wiertl"
+                    r"|wkretark|milwaukee|dewalt|makita"),
     ("home.furniture", r"biurko|\bmeble\b|polka|wieszak|suszarka (wiszac|do naczyn)|ociekacz|lina jutow"),
     ("home.chem", r"rekawice nitryl"),
     ("health.hygiene", r"opaska do wlosow|opaska do wlos"),

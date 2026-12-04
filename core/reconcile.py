@@ -158,6 +158,25 @@ def brand(merchant: str | None) -> str:
     return re.sub(r"[^a-z0-9]", "", s)
 
 
+def refund_mail(con, t, amount: float) -> dict | None:
+    """Письмо Allegro «Zwrot 45,00 zł za zakup …, w tym: <товар>» за 10 дней до возврата: вернули часть цены
+    (120 zł за товар, вернули 45) или товар без доставки — по сумме покупку не найти, по названию товара — да."""
+    want = f"{amount:.2f}".replace(".", ",")
+    for m in con.execute("SELECT subject FROM emails WHERE subject LIKE ? AND date(date) BETWEEN date(?, '-10 day') AND date(?)"
+                         " ORDER BY date DESC", (f"Zwrot {want} zł%", t["date"], t["date"])):
+        name = re.search(r"w tym:\s*(.+?)[.…]*\s*$", m["subject"] or "")
+        if not name:
+            continue
+        name = name.group(1)
+        r = con.execute("""SELECT p.id, i.name FROM purchases p JOIN items i ON i.purchase_id = p.id
+                           WHERE p.total >= ? AND date(p.date) BETWEEN date(?, '-90 day') AND date(?)
+                             AND substr(i.name, 1, length(?)) = ? ORDER BY p.date DESC""",
+                        (amount - 0.01, t["date"], t["date"], name, name)).fetchone()
+        if r:
+            return {"id": r["id"], "item": r["name"]}
+    return None
+
+
 def refund_origin(con, t, merchant: str | None = None) -> dict | None:
     """Исходная покупка возврата на карту: за 90 дней до него — покупка той же суммы, иначе покупка с позицией
     такой суммы (вернул один товар из заказа). Свой магазин, полное совпадение и найденные в банке — в приоритете.
@@ -175,6 +194,8 @@ def refund_origin(con, t, merchant: str | None = None) -> dict | None:
         if whole or (amount >= 5 and abs(r["v"] - amount) < 0.005):
             same = t["merchant"] is not None and r["merchant"] == t["merchant"]
             cands.append(((same, whole, r["bank_tx_id"] is not None, r["date"]), r))
+    if not cands and (hit := refund_mail(con, t, amount)):
+        return hit
     if not cands:
         b = brand(merchant or t.get("merchant"))
         shop = [r for r in con.execute("""SELECT p.id, p.merchant, p.date, p.total FROM purchases p

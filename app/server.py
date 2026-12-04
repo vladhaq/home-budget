@@ -13,7 +13,7 @@ import webbrowser
 from flask import Flask, jsonify, request, send_from_directory
 
 from core import categories, update
-from core.common import BUDGET, DATA, fold
+from core.common import BUDGET, DATA, fold, money
 from core.db import PAYMENT_METHODS, connect, get_meta, set_meta
 
 HOST, PORT = "127.0.0.1", 8765  # только локально, наружу не открываем
@@ -128,11 +128,14 @@ def data():
         "bt": p["bank_tx_id"] is not None, "bank": bank_info.get(p["bank_tx_id"]), "photos": photos.get(p["id"], []),
         "status": p["status"], "refund_of": p["refund_of"], "orig_total": p["orig_total"],
     } for p in con.execute("SELECT * FROM purchases WHERE date <> '' ORDER BY date")]
+    last_purchase = purchases[-1]["date"] if purchases else None
+    if hold := _hold_purchase(con):
+        purchases = sorted(purchases + [hold], key=lambda p: p["date"])
     return jsonify({
         "purchases": purchases, "categories": cats,
         "payments": {k or "unknown": v for k, v in PAYMENT_METHODS.items()},
         "meta": {"bank_last_date": get_meta(con, "bank_last_date"),
-                 "last_purchase": purchases[-1]["date"] if purchases else None,
+                 "last_purchase": last_purchase,
                  "update_last": json.loads(get_meta(con, "update_last") or "null"),
                  "update_running": update.is_running(), "bank_days_left": update.consent_days_left(),
                  "deals": _deals_summary(), "deal_stores": _deal_stores()},
@@ -141,6 +144,27 @@ def data():
         "rules": [dict(r) | {"path": cat_paths.get(r["category_id"])} for r in con.execute(
             "SELECT id, target, pattern, product_code, category_id, source, created FROM rules ORDER BY id DESC")],
     })
+
+
+def _hold_purchase(con) -> dict | None:
+    """Блокады в банке — строкой трат (analytics.holds). В базе её нет: каждый раз считается заново, править
+    и удалять нечего — уходит сама, когда банк проведёт операции."""
+    from core.analytics import holds
+    h = holds(con)
+    if not h:
+        return None
+    K = categories.key_ids(con)
+    note = f"заблокировано {money(h['blocked'])}"
+    if h["waiting"]:
+        note += (f", из них уже в списке чеками {money(sum(w['total'] for w in h['waiting']))} ("
+                 + ", ".join(f"{w['merchant']} {w['date'][8:10]}.{w['date'][5:7]}" for w in h["waiting"]) + ")")
+    return {"id": "hold", "source": "hold", "date": h["date"], "merchant": "Блокады в банке",
+            "store": "появится покупкой, когда банк проведёт", "total": h["amount"], "discount": 0, "pay": "card",
+            "card": None, "items": [{"line": 1, "name": "Ещё не проведено банком", "code": None, "qty": 1,
+                                     "unit_price": h["amount"], "amount": h["amount"], "discount": 0,
+                                     "cat": K.get("hold") or K.get("other"), "cat_src": "hold", "note": None}],
+            "note": note, "file": None, "bt": False, "bank": None, "photos": [], "status": None,
+            "refund_of": None, "orig_total": None}
 
 
 @app.get("/api/bank")

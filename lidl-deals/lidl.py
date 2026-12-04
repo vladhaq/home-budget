@@ -30,6 +30,8 @@ DATA = ROOT / "data"
 INDEX = DATA / "index.json"
 SENT = DATA / "reminders.json"
 HISTORY = DATA / "price_history.json"
+VER = 2  # формат индекса: 2 — блоки PDF разрезаны по колонкам (старые газетки перечитываются)
+ALERTS = DATA / "parse_alerts.json"  # о каких газетках уже писали, что разбор сломался
 WATCH = ROOT / "постоянные_позиции.txt"
 CONFIG = ROOT / "config.ini"
 SESSION = DATA / "telegram"  # файл входа в Telegram (budget подставляет общий)
@@ -43,8 +45,9 @@ FLYER_API = "https://endpoints.leaflets.schwarz/v4/flyer"
 FLYER_PAGE_URL = "https://www.lidl.pl/l/pl/gazetki/{slug}/view/flyer/page/{page}"
 
 LEGAL_MARKERS = ("artykuły prezentowane", "przy produktach lub do wyczerpania",
-                 "znaki firmowe", "więcej na lidl.pl")
-PRICE_RE = re.compile(r"^\d{1,4},\d{2}\*?$")
+                 "znaki firmowe", "więcej na lidl.pl", "produkty prezentowane", "bez dekoracji", "znaki towarowe",
+                 "co to jest nutri-score", "lidl.pl/sklepy")
+PRICE_RE = re.compile(r"^\d{1,4},\d{2}[*?]?$")  # «2,99?» — звёздочка на странице с испорченным шрифтом
 DATE_RE = re.compile(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?")
 # непродуктовые марки Lidl и корм для животных — на случай, если попадутся в продуктовой газетке
 NON_FOOD = ("silvercrest", "parkside", "livarno", "esmara", "lupilu", "crivit", "melinera", "auriol",
@@ -52,7 +55,8 @@ NON_FOOD = ("silvercrest", "parkside", "livarno", "esmara", "lupilu", "crivit", 
             "whiskas", "pedigree", "felix", "coshida", "orlando", "karma dla", "dla kota", "dla psa")
 # рекламные/информационные тексты, а не товары
 PROMO_TEXT = ("sprawdziliśmy", "porównanie", "nutri-score", "zakupy zrobiliśmy", "regulamin", "akcja trwa")
-UNIT_RE = re.compile(r"^\d+([.,]\d+)?\s?(g|kg|l|ml|szt|opak)\b|^\d+\s?x\s?\d+", re.I)
+# «4 x 100 g» — фасовка, «8 x 2,99 zł za puszkę» — нет (это цена за штуку в плашке упаковки пива)
+UNIT_RE = re.compile(r"^(\d+\s?[x×]\s?)?\d+([.,]\d+)?\s?(g|kg|l|ml|szt|opak)\b", re.I)
 
 
 def fold(s: str) -> str:
@@ -89,7 +93,7 @@ def flyer_slugs() -> list[str]:
     return sorted(s for s in set(re.findall(r"/l/pl/gazetki/([a-z0-9-]+)/ar/", html)) if is_food_flyer(s))
 
 
-def extract_pdf(url: str) -> list[dict]:
+def extract_pdf(url: str, split_columns: bool = False) -> list[dict]:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "f.pdf"
         with requests.get(url, headers=UA, timeout=120, stream=True) as r:
@@ -97,13 +101,40 @@ def extract_pdf(url: str) -> list[dict]:
             with open(path, "wb") as f:
                 for chunk in r.iter_content(1 << 20):
                     f.write(chunk)
-        pages = []
-        with pymupdf.open(path) as doc:
-            for pg in doc:
-                blocks = [[round(b[0]), round(b[1]), round(b[2]), round(b[3]), b[4].strip()]
-                          for b in pg.get_text("blocks") if b[6] == 0 and b[4].strip()]
-                pages.append({"w": round(pg.rect.width), "h": round(pg.rect.height), "blocks": blocks})
-        return pages
+        return read_pages(path, split_columns)
+
+
+def read_pages(path, split_columns: bool = False) -> list[dict]:
+    """Текстовые блоки страниц PDF: [x0, y0, x1, y1, текст]. split_columns — резать блок по колонкам (Kaufland, Lidl)."""
+    pages = []
+    with pymupdf.open(path) as doc:
+        for pg in doc:
+            raw = pg.get_text("dict", flags=pymupdf.TEXTFLAGS_BLOCKS)["blocks"]  # те же блоки, что get_text("blocks")
+            blocks = [blk for b in raw if b["type"] == 0
+                      for blk in (column_blocks(b) if split_columns else [block_of(b, b["lines"])]) if blk[4]]
+            pages.append({"w": round(pg.rect.width), "h": round(pg.rect.height), "blocks": blocks})
+    return pages
+
+
+def block_of(b: dict, lines: list) -> list:
+    box = b["bbox"] if len(lines) == len(b["lines"]) else [f(ln["bbox"][k] for ln in lines) for k, f in
+                                                            enumerate((min, min, max, max))]
+    return [round(v) for v in box] + ["\n".join("".join(s["text"] for s in ln["spans"]) for ln in lines).strip()]
+
+
+def column_blocks(b: dict, gap: float = 40) -> list[list]:
+    """Блок, разрезанный на колонки: PyMuPDF склеивает в один блок строки соседних ценников, стоящие в одну высоту
+    далеко друг от друга («29 99» гуся и «Ananas / sztuka» правее, «18 99» Häagen-Dazs и «SUPERCENA» Tchibo).
+    Колонка — строки, чьи отрезки по горизонтали пересекаются или ближе gap точек."""
+    groups = []  # [правый край, номера строк]
+    for k in sorted(range(len(b["lines"])), key=lambda k: b["lines"][k]["bbox"][0]):
+        x0, x1 = b["lines"][k]["bbox"][0], b["lines"][k]["bbox"][2]
+        if groups and x0 - groups[-1][0] < gap:
+            groups[-1][0] = max(groups[-1][0], x1)
+            groups[-1][1].append(k)
+        else:
+            groups.append([x1, [k]])
+    return [block_of(b, [b["lines"][k] for k in sorted(ks)]) for _, ks in groups]
 
 
 def flyer_products(f: dict) -> list[list]:
@@ -133,21 +164,26 @@ def update(verbose=True) -> dict:
         end = dt.date.fromisoformat(f.get("offerEndDate") or f["endDate"])
         if end < today():
             continue
-        if slug in old and old[slug]["id"] == f["id"]:
+        # тот же номер газетки, но PDF заменили (исправили цену) — другой размер файла: скачиваем заново
+        # и индекс старого формата (VER) — тоже
+        if (slug in old and old[slug]["id"] == f["id"] and old[slug].get("size") == f.get("fileSize")
+                and old[slug].get("v") == VER):
             fresh[slug] = old[slug]
             continue
         if verbose:
             print(f"  скачиваю: {f['name']} ({slug})")
         try:
-            pages = extract_pdf(f["pdfUrl"])
+            pages = extract_pdf(f["pdfUrl"], split_columns=True)
         except Exception as e:  # noqa: BLE001
             print(f"  ! не удалось скачать PDF {slug}: {e}")
             continue
-        fresh[slug] = {"id": f["id"], "name": f["name"],
+        fresh[slug] = {"id": f["id"], "size": f.get("fileSize"), "v": VER, "name": f["name"],
                        "start": f.get("offerStartDate") or f["startDate"],
                        "end": f.get("offerEndDate") or f["endDate"], "pages": pages,
                        "products": flyer_products(f)}
         record_history(slug, fresh[slug])
+    for slug, f in fresh.items():  # и у прежних газеток: разбор мог поменяться вместе с кодом
+        f["check"] = flyer_check(f, slug)
     index = {"updated": dt.datetime.now(TZ).isoformat(timespec="minutes"), "flyers": fresh}
     save_json(INDEX, index)
     if verbose:
@@ -167,7 +203,7 @@ def history_row(d: dict) -> dict:
 
 def record_history(slug: str, flyer: dict):
     """Каждое появление товара в газетке: обычная цена (для инфляции) и акция (для сезонности)."""
-    hist = load_json(HISTORY, {})
+    hist = forget_flyer(load_json(HISTORY, {}), slug)
     for pno, page in enumerate(flyer["pages"]):
         for b in page["blocks"]:
             if not is_product_block(b) or not looks_like_food_offer(b[4]):
@@ -176,8 +212,18 @@ def record_history(slug: str, flyer: dict):
             if d["price"] is None and not d["discount"]:
                 continue
             rows = hist.setdefault(fold(d["title"]), [])
-            rows[:] = [r for r in rows if r["slug"] != slug] + [history_row(d)]
+            rows[:] = [r for r in rows if r["slug"] != slug] + [history_row(d)]  # дубль на другой странице
     save_json(HISTORY, hist)
+
+
+def forget_flyer(hist: dict, slug: str) -> dict:
+    """Газетку перечитали (заменили PDF, новый формат) — её прежние строки истории уходят все: название товара могло
+    распознаться иначе («Mix 24 pralin Szukaj na standzie» → «Ferrero Collection»)."""
+    for key in list(hist):
+        hist[key] = [r for r in hist[key] if r["slug"] != slug]
+        if not hist[key]:
+            del hist[key]
+    return hist
 
 
 def previous_price(d: dict):
@@ -217,7 +263,20 @@ def is_date_block(text: str) -> bool:
         r"\b(od|do|tylko|oferta|ważn|wazn|poniedzia|wtor|środ|czwart|piąt|sobot|niedziel)", t) is not None
 
 
+def on_top(blocks: list) -> list:
+    """Плашки с датами, лежащие одна на другой: под видимой — текст шаблона другой газетки («Od czwartku, 12.11»
+    под «Od piątku, 13.11»). Видна нарисованная позже — дальше в списке блоков PDF; закрытые ею выбрасываем."""
+    def overlap(a, b):
+        w, hh = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+        return w > 0 and hh > 0 and w * hh > 0.5 * min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return [b for i, b in enumerate(blocks) if not any(overlap(b, c) for c in blocks[i + 1:])]
+
+
 def parse_dates(text: str, flyer: dict):
+    # шаблон и видимая плашка бывают и в одном блоке: «Od poniedziałku, 2.03 do 14.11 Od poniedziałku, 16.11» —
+    # видна последняя фраза
+    text = [p for p in re.split(r"(?i)(?=\b(?:od|tylko)\b)", text) if DATE_RE.search(p)][-1:] or [text]
+    text = text[0].strip()
     year = int(flyer["start"][:4])
     found = []
     for d, m, y in DATE_RE.findall(text):
@@ -254,7 +313,7 @@ def title_of(text: str) -> str:
 
 
 def to_float(s: str):
-    return float(s.replace("*", "").replace(",", ".")) if s else None
+    return float(s.replace("*", "").replace("?", "").replace(",", ".")) if s else None
 
 
 def is_product_block(b) -> bool:
@@ -263,22 +322,35 @@ def is_product_block(b) -> bool:
     return len(lines) >= 3 and any(UNIT_RE.match(ln) or "=" in ln for ln in lines)
 
 
-def grow_cell(blocks: list, hit: list, h: int) -> list:
+def is_description(b) -> bool:
+    """Описание товара или групповой акции («Wszystkie słodycze Favorina / Szczegóły promocji dostępne na str. 8»,
+    без веса): чужое описание в карточке — не мост к его ценникам и не источник условий."""
+    low = b[4].lower()
+    return is_product_block(b) or "szczegóły promocji" in low or low.lstrip().startswith("wszystkie")
+
+
+def grow_cell(blocks: list, hit: list, h: int, links: list = (), w: float | None = None) -> list:
     """Блоки карточки: соседи товара, плюс цепочкой через «чужие» блоки без товаров
-    (плашки «-30%», «Taniej drugi...»), но не дальше ~трети страницы вниз."""
+    (плашки «-30%», «Taniej drugi...»), но не дальше ~трети страницы вниз. links — плашки дат: цепочка идёт и через
+    них (под описанием «Indyk – podudzia» сначала «Od pon., 30.11», а цена «11,99» — уже под ней), но в карточку
+    они не входят. Через блоки шире 0,6 страницы (сноски, заголовки разделов) цепочка не идёт."""
     near = 0.045 * h
-    cell = [b for b in blocks if gap(b, hit) <= near]
-    frontier = [b for b in cell if not is_product_block(b) or b is hit]
+    pool = list(blocks) + [b for b in links if b not in blocks]
+    cell = [b for b in pool if gap(b, hit) <= near]
+    def wide(b):
+        return bool(w) and b[2] - b[0] > 0.6 * w
+    frontier = [b for b in cell if (not is_description(b) and not wide(b)) or b is hit]
     while frontier:
         cur = frontier.pop()
-        for o in blocks:
-            if o in cell or is_product_block(o) or gap(o, cur) > near:
+        for o in pool:
+            if o in cell or is_description(o) or gap(o, cur) > near:
                 continue
             if o[1] - hit[3] > 0.3 * h or hit[1] - o[3] > 0.1 * h:
                 continue
             cell.append(o)
-            frontier.append(o)
-    return cell
+            if not wide(o):
+                frontier.append(o)
+    return [b for b in cell if b not in links]
 
 
 UNIT_PRICE_RE = re.compile(r"(1\s?kg|1\s?l|100\s?g|100\s?ml)\s*=\s*(\d+,\d{2})", re.I)
@@ -312,7 +384,7 @@ def pack_qty(size: str | None, unit: str | None) -> float | None:
     """Сколько кг/л в упаковке: «500 g» → 0.5, «4 x 100 g» → 0.4, «1,5 l» → 1.5. Только для той же единицы, что цена."""
     # однозначный размер: «500 g», «4 x 150 g»; «165 g, 175 g» (варианты) — первый, цена за кг в газетке — по нему;
     # «33-45 g» и «100 g = 4,61» — нет
-    sizes = [s.strip() for s in (size or "").lower().split(",")]
+    sizes = [s.strip() for s in re.split(r",(?!\d)", (size or "").lower())]  # «1,5 l» — не два размера
     one_rx = r"(?:(\d+)\s*[x×]\s*)?(\d+(?:[.,]\d+)?)\s*(kg|g|l|ml)\.?"
     if not sizes or not all(re.fullmatch(one_rx, s) for s in sizes):
         return None
@@ -325,25 +397,115 @@ def pack_qty(size: str | None, unit: str | None) -> float | None:
     return n * (v / 1000 if u in ("g", "ml") else v)
 
 
+SIZE_PART_RE = re.compile(r"\b\d+\s?[x×]\s?\d+(?:[.,]\d+)?\s?(?:kg|g|l|ml)\b", re.I)
+SIZE_RANGE_RE = re.compile(r"\d+(?:[.,]\d+)?\s?[-–]\s?\d+(?:[.,]\d+)?\s?(?:kg|g|l|ml)", re.I)
+
+
+def size_of(hit_text: str) -> str | None:
+    """Фасовка из описания: строка «500 g», «4 x 100 g». Не «1 L = 1,26» — это цена за литр (у воды фасовка внутри
+    строки: «Sześciosztuk, 6 x 1,5 L»), не «Limit: 3 kg»; «68-76 g» — фасовка для показа."""
+    lines = [ln.strip() for ln in hit_text.splitlines()[1:] if ln.strip()]
+    whole = next((ln for ln in lines if UNIT_RE.match(ln) and "=" not in ln), None)
+    if whole:
+        return whole
+    for ln in lines:
+        if "=" in ln or ln.lower().startswith(("limit", "cena", "przy zakupie", "*")):
+            continue
+        if SIZE_RANGE_RE.fullmatch(ln):
+            return ln
+        if m := SIZE_PART_RE.search(ln):
+            return m.group(0)
+    return None
+
+
+def own_price(hit_text: str, prices: list, old) -> float | None:
+    """Цена акции, которую подтверждает блок самого товара. В карточку попадают и ценники соседей, а самая низкая
+    цена — не всегда своя (Kinder Crispy брал 7,89 соседнего Duplo, бублик — 1,19 булки). Свидетельства: цена строкой
+    в самом блоке («100 g = 2,49 / 1,99»); цена карточки, что сходится с ценой за кг/л из блока × фасовка; цена
+    карточки, названная в тексте блока («Cena za 1 szt. przy zakupie 2 szt.: 3,49/szt.»). Обычная цена — не она."""
+    lines = [ln.strip() for ln in hit_text.splitlines()]
+    inside = [p for p in (to_float(ln) for ln in lines if PRICE_RE.match(ln)) if p != old]
+    if inside:
+        return inside[0]
+    cands = [p for p in prices if p != old]
+    size = size_of(hit_text)
+    unit, per_unit, _ = parse_units(hit_text, "", discounted=True)  # только цена за кг до «cena przed obniżką»
+    qty = pack_qty(size, unit)
+    if per_unit and qty:
+        exp = per_unit * qty
+        fit = [p for p in cands if abs(p - exp) / exp <= 0.03]
+        if fit:
+            return min(fit, key=lambda p: abs(p - exp))
+    named = {to_float(x) for x in re.findall(r"(?<![\d,])\d+,\d{2}(?!\d)", UNIT_PRICE_RE.sub(" ", hit_text.lower()))}
+    return next((p for p in cands if p in named), None)
+
+
+OLD_RX = r"(?:przed obniżką|poza promocją|najniższa cena z 30 dni)[^:]*:\s*(?:1 kg = |1 l = )?(\d+,\d{2})"
+
+
+def confirmed(hit_text: str, cell: list) -> bool:
+    """Цены карточки подтверждает описание товара: среди них есть «было» из описания или своя цена (own_price)."""
+    m = re.search(OLD_RX, hit_text.lower())
+    old = to_float(m.group(1)) if m else None
+    prices = sorted({to_float(ln.strip()) for b in cell for ln in b[4].splitlines() if PRICE_RE.match(ln.strip())})
+    return (old is not None and old in prices) or own_price(hit_text, prices, old) is not None
+
+
 def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
     h = page["h"]
     blocks = [b for b in page["blocks"] if not is_legal(b[4])]
-    cell = grow_cell([b for b in blocks if not is_date_block(b[4])], hit, h)
+    date_blocks = on_top([b for b in blocks if is_date_block(b[4])])
+    # своя плашка дат — сразу под описанием, выровнена по его левому краю (на страницах-сетках у каждого товара своя);
+    # широкая «шапка» следующего раздела под товаром — не его. Через свою плашку карточка доходит до цены под ней
+    under = [b for b in date_blocks if hit[3] - 2 <= b[1] <= hit[3] + 0.035 * h
+             and abs(b[0] - hit[0]) <= 0.03 * page.get("w", 468)]
+    pool = [b for b in blocks if not is_date_block(b[4])]
+    # плашка, что висит прямо под чужим описанием и выровнена по его левому краю, — его («Taniej drugi, tańszy» пасты
+    # Aquafresh не у прокладок слева)
+    w = page.get("w", 468)
+    descs = [p for p in pool if p is not hit and is_description(p)]
+    pool = [b for b in pool if b is hit or is_description(b) or abs(b[0] - hit[0]) <= 0.03 * w or not any(
+        abs(b[0] - p[0]) <= 0.03 * w and -2 <= b[1] - p[3] <= 0.08 * h for p in descs)]
+    cell = grow_cell(pool, hit, h, links=under, w=page.get("w"))
+    if under:
+        # своя плашка дат под описанием — ценник под ней, а всё, что целиком выше описания, — низ карточки соседа
+        # сверху («1,99» пудинга над Pisaki 6,99, «−17%» утиного филе над ножками). Бывает и наоборот: описание внизу
+        # своей карточки («5 + 3 gratis / 4,79 / Carlsberg … Cena poza promocją: 4,79»), а под ним — плашка
+        # следующей. Решает цена, которую подтверждает само описание
+        lower = grow_cell([b for b in pool if b is hit or b[3] > hit[1]], hit, h, links=under, w=page.get("w"))
+        if confirmed(hit[4], lower) or not confirmed(hit[4], cell):
+            cell = lower
     text = "\n".join(b[4] for b in sorted(cell, key=lambda b: (b[1], b[0])))
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     low = text.lower()
+    # условия — из самого товара и плашек вокруг, не из описаний соседей («przy zakupie 2» Duplo у Kinder Crispy)
+    own = "\n".join(b[4] for b in sorted(cell, key=lambda b: (b[1], b[0])) if b is hit or not is_description(b))
+    own_lines = [ln.strip() for ln in own.splitlines() if ln.strip()]
 
     old = None
-    # обычная цена — сначала в блоке самого товара (в ячейке бывает и фраза соседнего: «Flaki» брали цену «Schab»)
-    old_rx = r"(?:przed obniżką|poza promocją|najniższa cena z 30 dni)[^:]*:\s*(?:1 kg = |1 l = )?(\d+,\d{2})"
-    m = re.search(old_rx, hit[4].lower()) or re.search(old_rx, low)
+    # обычная цена — из блока самого товара или плашек вокруг, не из описаний соседей («Flaki» брали цену «Schab»,
+    # вода — «было 1,99» сока Dawtona)
+    own_old = re.search(OLD_RX, hit[4].lower())
+    m = own_old or re.search(OLD_RX, own.lower())
     if m:
         old = to_float(m.group(1))
     prices = sorted({to_float(ln) for ln in lines if PRICE_RE.match(ln)})
-    promo = next((p for p in prices if p != old), None)
-    if old is None and len(prices) >= 2:
-        old = prices[-1]
     discounts = [int(x) for x in re.findall(r"(?:-\s?|taniej o\s*)(\d{1,2})\s?%", text, re.I)]
+    promo = own_price(hit[4], prices, old)
+    sure = promo is not None
+    if sure:
+        if not own_old:
+            # «было» не из блока товара — только та цена карточки, с которой своя цена сходится по скидке из карточки
+            # (иначе это цена соседа: «Cena poza promocją 14,99» гвоздики у кашпо за 12,99)
+            old = next((p for p in sorted({old, *prices} - {None}, reverse=True) if p > promo
+                        and any(abs((1 - promo / p) * 100 - d) <= 1.5 for d in discounts)), None)
+    else:
+        # иначе — самая низкая цена карточки; ниже обычной из блока товара, если такая есть (28,99 утки над индейкой,
+        # у которой «было» 14,99)
+        below = [p for p in prices if p != old and not (own_old and p >= old)]
+        promo = next(iter(below or [p for p in prices if p != old]), None)
+        if old is None and len(prices) >= 2:
+            old = prices[-1]
     approx = False
     if promo is None and flyer.get("products"):
         tw = set(re.findall(r"\w{3,}", fold(title_of(hit[4]))))
@@ -357,27 +519,30 @@ def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
             promo = best
     # «6 + 6 gratis», «2 + 1 za grosz»: рядом стоит обычная цена за штуку — считаем реальную
     bundle = None
-    m = re.search(r"(\d{1,2})\s*\+\s*(\d{1,2})\s*(gratis|za grosz)", re.sub(r"\s+", " ", low))
-    if m:
-        n, extra, kind = int(m.group(1)), int(m.group(2)), m.group(3)
+    bm = re.search(r"(\d{1,2})\s*\+\s*(\d{1,2})\s*(gratis|za grosz)", re.sub(r"\s+", " ", own.lower()))
+    if bm:
+        n, extra, kind = int(bm.group(1)), int(bm.group(2)), bm.group(3)
         base = old or (prices[-1] if prices else None)
-        bundle = {"n": n, "extra": extra, "kind": kind, "base": base}
-        if base:
-            eff = round(base * n / (n + extra) + (0.01 * extra / (n + extra) if kind == "za grosz" else 0), 2)
-            if promo is None or promo >= base or abs(promo - eff) / eff > 0.1:
-                promo, approx = eff, True
-            old = base
-        if not discounts:
-            discounts = [round(extra / (n + extra) * 100)]
-    if old and discounts and not bundle:
+        eff = round(base * n / (n + extra) + (0.01 * extra / (n + extra) if kind == "za grosz" else 0), 2) if base else None
+        # цена, «было» и скидка карточки сходятся между собой (масло 2,99 при 4,99 и «−40%») — цена точная
+        fits = bool(promo and old and promo < old and any(abs((1 - promo / old) * 100 - d) <= 1.5 for d in discounts))
+        if not ((sure or fits) and eff and abs(promo - eff) / eff > 0.1):  # с «1 + 1» не сходится — плашка соседа
+            bundle = {"n": n, "extra": extra, "kind": kind, "base": base}
+            if eff:
+                if not sure and (promo is None or promo >= base or abs(promo - eff) / eff > 0.1):
+                    promo, approx = eff, True
+                old = base
+            if not discounts:
+                discounts = [round(extra / (n + extra) * 100)]
+    if old and discounts and not bundle and not sure:
         # цена часто нарисована картинкой или рядом стоит цена соседнего товара — сверяемся со скидкой
         expected = round(old * (1 - max(discounts) / 100), 2)
         if promo is None or abs(promo - expected) / expected > 0.1:
             promo, approx = expected, True
 
     conditions = []
-    flat = re.sub(r"\s+", " ", low)
-    if "aktywuj kupon" in low or "lidl plus" in low:
+    flat = re.sub(r"\s+", " ", own.lower())
+    if "aktywuj kupon" in flat or "lidl plus" in flat:
         conditions.append("нужен купон Lidl Plus (активировать в приложении)")
     if "drugi, tańszy" in flat or "drugi tańszy" in flat:
         conditions.append("скидка на второй, более дешёвый товар")
@@ -388,19 +553,24 @@ def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
         what = "бесплатно" if bundle["kind"] == "gratis" else "за 1 grosz"
         per = f", выходит ≈{money(promo)}/шт." if bundle["base"] else ""
         conditions.append(f"купи {n} — ещё {extra} {what} (бери {total}{per})")
-    for ln in lines:
+    for ln in own_lines:
         l2 = re.sub(r"\s+", " ", ln.lower())
         if l2 in ("taniej", "drugi, tańszy", "produkt", "miksuj", "dowolnie", "gratis", "za grosz*"):
             continue
-        if bundle and re.fullmatch(r"\d+ \+ \d+( gratis\*?| za grosz\*?)?", l2):
-            continue
-        if any(k in l2 for k in ("przy zakupie", "cena za 1", "gratis", "limit:", "+1", "za 1 zł")):
+        if bm and re.fullmatch(r"\d+ \+ \d+( gratis\*?| za grosz\*?)?", l2):
+            continue  # своя «N + M» — уже условием выше; чужая (не сошлась со своей ценой) — не условие
+        # «6 x 1,89 zł za butelkę» — цена за упаковку, а за штуку — вот столько
+        if any(k in l2 for k in ("przy zakupie", "cena za 1", "gratis", "limit:", "+1", "za 1 zł")) \
+                or re.search(r"\d,\d{2} zł za (butelkę|puszkę)", l2):
             conditions.append(ln.lstrip("* "))
 
-    # даты: ближайший к товару блок-«шапка» с датами, иначе даты газетки
+    # даты: плашка самого товара сразу под его названием (на страницах-сетках у каждого товара своя: филе — «Od pt.,
+    # 13.11», а над ним — плашка мандаринов «Od czw., 12.11»), иначе ближайшая к товару «шапка» над ним, иначе
+    # даты газетки
     dates = None
-    date_blocks = [b for b in blocks if is_date_block(b[4])]
-    if date_blocks:
+    if under:
+        dates = parse_dates(min(under, key=lambda b: b[1])[4], flyer)
+    elif date_blocks:
         above = [b for b in date_blocks if b[1] <= hit[1]] or date_blocks
         best = min(above, key=lambda b: gap(b, hit))
         dates = parse_dates(best[4], flyer)
@@ -408,10 +578,14 @@ def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
         dates = dt.date.fromisoformat(flyer["start"]), dt.date.fromisoformat(flyer["end"])
 
     discount = max(discounts) if discounts else None
-    if discount is None and promo and old and old > promo:
-        discount = round((1 - promo / old) * 100)
+    if sure:  # скидка — та из карточки, что сходится со своей ценой («−32%» имбиря соседа у авокадо — нет)
+        pct = (1 - promo / old) * 100 if old and old > promo else None
+        discount = None if pct is None else next((d for d in discounts if abs(d - pct) <= 1.5), int(pct + 1e-6))
+    elif promo and old and old > promo:  # из скидок карточки — та, что сходится с ценой («−17%» утки сверху — нет)
+        pct = (1 - promo / old) * 100
+        discount = next((d for d in discounts if abs(d - pct) <= 1.5), discount if discounts else round(pct))
 
-    size = next((ln.strip() for ln in hit[4].splitlines()[1:] if UNIT_RE.match(ln.strip())), None)
+    size = size_of(hit[4])
     unit, unit_price, unit_regular = parse_units(hit[4], low, discounted=old is not None)
     one = re.fullmatch(r"1\s?(kg|l)\b.*", (size or "").lower())
     if one:  # «1 kg», «1 L» — цена за упаковку и есть цена за кг/л
@@ -421,7 +595,7 @@ def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
     # цена нарисована картинкой, а в ячейке — цена или «−50%» соседнего товара: цена расходится с ценой за кг/л
     # из блока самого товара («500 g, 1 kg = 27,98» — это 13,99, а не 15,99 × 0,5). Верим цене за кг, скидку пересчитываем
     qty = pack_qty(size, unit)
-    if not bundle and unit_price and qty and not one:
+    if not bundle and not sure and unit_price and qty and not one:
         by_unit = round(unit_price * qty, 2)
         # цена за кг в блоке бывает обычной, а не акционной — тогда она ничего не говорит о цене по акции
         promo_unit = not (unit_regular and abs(unit_price - unit_regular) < 0.01) and not (old and by_unit >= old * 0.98)
@@ -456,6 +630,16 @@ def word_matches(word: str, token: str) -> bool:
     return word.startswith(stem) and len(word) - len(stem) <= 3
 
 
+def search_words(text: str) -> list[str]:
+    """Слова для поиска: «M&M’S» — одно слово «mms», «Jerry’s» — «jerrys», «Carte d’Or» — «carte dor»."""
+    return re.findall(r"\w+", re.sub(r"(?<=\w)[&'’‘`](?=\w)", "", fold(text)))
+
+
+def search_tokens(query: str) -> list[str]:
+    """Слова запроса; короткие ('z', 'w', 'i' — предлоги) отбрасываются, но «m&m» — нет."""
+    return [t for q in fold(query).split() if len(q) > 2 or q.isdigit() for t in search_words(q) if len(t) > 1 or t.isdigit()]
+
+
 def looks_like_food_offer(text: str) -> bool:
     low = text.lower()
     first = next((ln for ln in text.splitlines() if ln.strip()), "")
@@ -468,7 +652,7 @@ def looks_like_food_offer(text: str) -> bool:
 
 
 def search(index: dict, query: str, include_past=False) -> list[dict]:
-    tokens = [t for t in fold(query).split() if len(t) > 2 or t.isdigit()]  # 'z', 'w', 'i' — предлоги
+    tokens = search_tokens(query)
     if not tokens:
         return []
     seen: dict = {}
@@ -477,7 +661,7 @@ def search(index: dict, query: str, include_past=False) -> list[dict]:
             for b in page["blocks"]:
                 if is_legal(b[4]) or is_date_block(b[4]):
                     continue
-                words = re.findall(r"\w+", fold(b[4]))
+                words = search_words(b[4])
                 if not all(any(word_matches(w, t) for w in words) for t in tokens):
                     continue
                 if not looks_like_food_offer(b[4]):
@@ -496,6 +680,72 @@ def search(index: dict, query: str, include_past=False) -> list[dict]:
     deals = list(seen.values())
     deals.sort(key=lambda d: (d["start"], d["title"]))
     return deals
+
+
+# ---------------------------------------------------------------- самопроверка разбора
+
+def new_check() -> dict:
+    return {"blocks": 0, "deals": 0, "no_price": 0, "approx": 0, "unit": 0, "unit_ok": 0, "with_old": 0, "odd": 0}
+
+
+def count_deal(c: dict, d: dict, expected: list):
+    """В самопроверку: акция d; expected — цены, которых ждём по цене за кг/л из описания (пусто — её нет).
+    odd — цена, «было» и скидка не сходятся между собой (цена не ниже «было», напечатанная скидка расходится с ценами
+    больше чем на 3 п. п., скидка от 70%): так бывает, когда они взяты у разных товаров. Этот признак не зависит от
+    того, как выбрана цена (сверка с ценой за кг — зависит: по ней цену и выбирают)."""
+    c["deals"] += 1
+    if d["price"] is None:
+        c["no_price"] += 1
+        return
+    c["approx"] += bool(d["approx"])
+    if d["old_price"]:
+        p, old, disc = d["price"], d["old_price"], d["discount"]
+        pct = (1 - p / old) * 100
+        c["with_old"] += 1
+        c["odd"] += p >= old or bool(disc and abs(disc - pct) > 3) or pct >= 70
+    if expected:
+        c["unit"] += 1
+        c["unit_ok"] += any(p and abs(p - e) / e <= 0.12 for p in (d["price"], d["old_price"]) for e in expected)
+
+
+def flyer_check(flyer: dict, slug: str) -> dict:
+    """Самопроверка разбора газетки: сколько товаров, у скольких нет цены или она приблизительная (≈) и у скольких
+    цена (или обычная цена) сходится с ценой за кг/л из описания товара. На исправном разборе сходится почти всё,
+    без цены и ≈ — по нескольку процентов; газетка поменяла формат — эти доли проседают (check_problems)."""
+    c = new_check()
+    for pno, page in enumerate(flyer["pages"]):
+        c["blocks"] += len(page["blocks"])
+        for b in page["blocks"]:
+            if not is_product_block(b) or is_legal(b[4]) or is_date_block(b[4]) or not looks_like_food_offer(b[4]):
+                continue
+            d = build_deal(flyer, slug, pno, page, b)
+            m, qty = UNIT_PRICE_RE.search(b[4].lower()), pack_qty(d["size"], d["unit"])
+            per = to_float(m.group(2)) * (10 if m.group(1).startswith("100") else 1) if m else None
+            count_deal(c, d, [per * qty] if per and qty else [])
+    return c
+
+
+def check_problems(check: dict | None) -> list[str]:
+    """Что в самопроверке похоже на сломанный разбор — повод его доработать (Kaufland до правки 3.12: цена сходилась
+    у 50 из 525). Газетка без текста (одни картинки, у Kaufland бывают) — не поломка: читать в ней нечего."""
+    if not check:
+        return []
+    n, out = check["deals"], []
+    if not n:
+        return ["текст есть, а товаров не найдено ни одного"] if check.get("blocks", 0) >= 200 else []
+    if check["unit"] >= 10 and check["unit_ok"] < 0.9 * check["unit"]:
+        out.append(f"цена сходится с ценой за кг/л только у {check['unit_ok']} из {check['unit']}")
+    if n >= 10 and check["no_price"] > 0.2 * n:
+        out.append(f"без цены {check['no_price']} из {n}")
+    if n >= 10 and check["approx"] > 0.2 * n:
+        out.append(f"цена приблизительная у {check['approx']} из {n}")
+    # цена за кг/л есть у половины–трёх четвертей товаров; пропала — поменялась её запись, и сверка выше ослепла
+    if n >= 30 and check["unit"] < 0.25 * n:
+        out.append(f"цена за кг/л найдена только у {check['unit']} из {n} товаров — её запись могла поменяться")
+    odd, with_old = check.get("odd", 0), check.get("with_old", 0)
+    if odd >= 8 and odd > 0.05 * with_old:  # исправный разбор: 0–3% (старый разбор Lidl до 4.12 — ~8%)
+        out.append(f"цена, «было» и скидка не сходятся между собой у {odd} из {with_old}")
+    return out
 
 
 # ---------------------------------------------------------------- вывод
@@ -568,10 +818,10 @@ REPORT = DATA / "report.html"
 
 
 def find_history(query: str) -> dict[str, list[dict]]:
-    tokens = [t for t in fold(query).split() if len(t) > 2 or t.isdigit()]
+    tokens = search_tokens(query)
     out = {}
     for key, rows in load_json(HISTORY, {}).items():
-        words = re.findall(r"\w+", key)
+        words = search_words(key)
         if tokens and all(any(word_matches(w, t) for w in words) for t in tokens):
             out[key] = sorted(rows, key=lambda r: r["start"])
     return out
@@ -790,6 +1040,34 @@ def deal_key(d: dict) -> str:
     return f"{d['slug']}|{d['page']}|{fold(d['title'])}|{d['start']}"
 
 
+async def reminder_chat(client, spec: str):
+    """Куда напоминать — [telegram] deals_chat: название группы («Promotions»), @имя, ссылка-приглашение или id;
+    пусто — Избранное. -> (кому отправлять, как назвать в сообщениях)."""
+    spec = (spec or "").strip()
+    if not spec:
+        return "me", "Избранное"
+    if re.fullmatch(r"-?\d+", spec):
+        chat = await client.get_entity(int(spec))
+    elif "/+" in spec or "joinchat/" in spec:
+        from telethon.tl.functions.messages import CheckChatInviteRequest
+        from telethon.tl.types import ChatInviteAlready, ChatInvitePeek
+        invite = await client(CheckChatInviteRequest(spec.rstrip("/").split("/")[-1].lstrip("+")))
+        if not isinstance(invite, (ChatInviteAlready, ChatInvitePeek)):
+            raise RuntimeError(f"Ты не состоишь в группе {spec} (config.ini → [telegram] deals_chat)")
+        chat = invite.chat
+    elif spec.startswith(("@", "http", "t.me/")):
+        chat = await client.get_entity(spec)
+    else:
+        chat = None
+        async for d in client.iter_dialogs():
+            if (d.name or "").strip().lower() == spec.lower():
+                chat = d.entity
+                break
+        if chat is None:
+            raise RuntimeError(f"В Telegram нет чата «{spec}» (config.ini → [telegram] deals_chat)")
+    return chat, f"«{getattr(chat, 'title', None) or spec}»"
+
+
 def schedule_reminders(deals: list[dict], interactive: bool = True) -> list[dict]:
     """interactive=False (интерфейс бюджета, автообновление): без входа не спрашиваем телефон, а сообщаем об ошибке."""
     if not deals:
@@ -816,6 +1094,7 @@ def schedule_reminders(deals: list[dict], interactive: bool = True) -> list[dict
                 raise RuntimeError("Нужен вход в Telegram: python budget.py telegram")
         # при первом запуске Telethon спросит в терминале телефон и код из Telegram
         async with client:
+            chat, where = await reminder_chat(client, tg.get("deals_chat", ""))
             for d in deals:
                 key = deal_key(d)
                 if key in sent:
@@ -823,11 +1102,11 @@ def schedule_reminders(deals: list[dict], interactive: bool = True) -> list[dict
                     results.append({"title": d["title"], "skipped": True})
                     continue
                 at = remind_time(d, clock)
-                await client.send_message("me", reminder_text(d, at), schedule=at, link_preview=False)
+                await client.send_message(chat, reminder_text(d, at), schedule=at, link_preview=False)
                 sent.add(key)
                 when = at.strftime("%d.%m %H:%M") if at else "сразу"
-                results.append({"title": d["title"], "when": when})
-                print(f"  ✓ {d['title']} — напоминание в Избранном: {when}")
+                results.append({"title": d["title"], "when": when, "chat": where})
+                print(f"  ✓ {d['title']} — напоминание в Telegram ({where}): {when}")
 
     DATA.mkdir(exist_ok=True)
     try:
@@ -835,6 +1114,51 @@ def schedule_reminders(deals: list[dict], interactive: bool = True) -> list[dict
     finally:
         save_json(SENT, sorted(sent))
     return results
+
+
+def telegram_send(text: str):
+    """Одно сообщение в чат напоминаний ([telegram] deals_chat, пусто — Избранное), сразу, без входа — ошибка."""
+    cfg = configparser.ConfigParser()
+    if not cfg.read(CONFIG, encoding="utf-8") or not cfg.get("telegram", "api_id", fallback="").strip():
+        raise RuntimeError("Нет ключей Telegram (api_id/api_hash) в config.ini")
+    from telethon import TelegramClient
+
+    tg = cfg["telegram"]
+
+    async def run():
+        client = TelegramClient(str(SESSION), int(tg["api_id"]), tg["api_hash"])
+        await client.connect()
+        if not await client.is_user_authorized():
+            await client.disconnect()
+            raise RuntimeError("Нужен вход в Telegram: python budget.py telegram")
+        async with client:
+            chat, _ = await reminder_chat(client, tg.get("deals_chat", ""))
+            await client.send_message(chat, text, link_preview=False)
+
+    asyncio.run(run())
+
+
+def notify_parse_problems(problems: dict) -> int:
+    """Сообщение в Telegram: разбор этих газеток, похоже, сломался — нужна доработка. problems: ключ версии газетки
+    (магазин, номер, размер PDF) → [«Lidl «Gazetka» (03.12–06.12):», что не так…]. О каждой версии — один раз:
+    сломанная газетка не пишет каждый день, а новая (или заменённый PDF) — пишет снова. -> сколько газеток в сообщении."""
+    sent = set(load_json(ALERTS, []))
+    todo = {k: v for k, v in problems.items() if k not in sent}
+    if not todo:
+        return 0
+    lines = ["⚠ Газетки: разбор, похоже, сломался — нужна доработка (мог поменяться формат газетки)"]
+    for head, *bad in todo.values():
+        lines += ["", head] + [f"– {b}" for b in bad]
+    text = "\n".join(lines)
+    try:  # язык — как у интерфейса бюджета
+        from core.i18n import localize
+        text = localize(text)
+    except ImportError:
+        pass
+    telegram_send(text)
+    DATA.mkdir(exist_ok=True)
+    save_json(ALERTS, sorted(sent | set(todo)))
+    return len(todo)
 
 
 # ---------------------------------------------------------------- команды

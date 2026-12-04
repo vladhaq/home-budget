@@ -425,9 +425,9 @@ const photoLinks = p => (p.photos || []).map((f, i) => ` · <a href="/file/${esc
   title="фото бумажного чека совпало с этой покупкой по сумме и времени">📷 фото чека${p.photos.length > 1 ? " " + (i + 1) : ""}</a>`).join("")
   + ((p.photos || []).length ? ` <span class="st" style="--c:var(--green)">✓ совпало с фото</span>` : "");
 const noteHtml = it => it.note ? `<div class="note">${esc(it.note)}</div>` : "";
-const noteBtn = (pid, it) => `<button class="mini${it.note ? " has" : ""}" type="button" data-note-pid="${esc(pid)}" data-note-line="${it.line}"
+const noteBtn = (pid, it) => pid === "hold" ? "" : `<button class="mini${it.note ? " has" : ""}" type="button" data-note-pid="${esc(pid)}" data-note-line="${it.line}"
   data-note-name="${esc(it.name)}" data-note-text="${esc(it.note || "")}" title="${it.note ? "изменить комментарий" : "комментарий: что купил"}">${ICON.note}</button>`;
-const delBtn = p => p.source === "bank" ? "" :
+const delBtn = p => p.source === "bank" || p.source === "hold" ? "" :
   `<button class="mini danger" type="button" data-hide="${esc(p.id)}" title="удалить покупку (незавершённая оплата, дубль)">${ICON.trash}</button>`;
 async function editNote(d) {
   const v = await promptBox({title: "Что купил?", value: d.noteText, placeholder: "например: кофе и круассан",
@@ -508,7 +508,7 @@ function occRow(a, cols) {
           ${pnote(p) ? `<div class="warn" style="font-size:.8em">${esc(pnote(p))}</div>` : ""}</div></div></td>
         <td>${b ? `${esc(bankType(b.type))}<div class="muted">${esc([b.who, b.desc].filter(Boolean).join(" · "))}</div>${
             b.date !== p.date.slice(0, 10) ? `<div class="muted">списано ${ddmmyy(b.date)}</div>` : ""}`
-          : `<span class="muted">${p.pay === "cash" ? "наличные" : "нет в выписке PKO"}</span>`}</td>
+          : `<span class="muted">${p.pay === "cash" ? "наличные" : p.source === "hold" ? "блокада, ещё не проведена" : "нет в выписке PKO"}</span>`}</td>
         ${anyBank ? `<td>${p.source === "bank" ? nearby(p) : ""}</td>` : ""}
         <td style="white-space:nowrap">${catPick(it.cat, "item", {name: it.name, pid: p.id, line: it.line})}${noteBtn(p.id, it)}</td>
         <td class="n">${zl(net(it))}</td></tr>`;

@@ -156,3 +156,13 @@ def test_vape(text, key):
 ])
 def test_note_languages(note, lang, key):
     assert note_category(note, lang) == key
+
+
+def test_cookware_and_sealant():
+    """Посуда — раньше ремонта (ручка крышки «из силикона» — не герметик); силиконовая форма — не ремонт."""
+    from core.categories import keyword_category as kc
+    assert kc("Gałka do pokrywki z silikonu, biała") == "home.furniture"
+    assert kc("Pokrywka szklana 24 cm") == "home.furniture"
+    assert kc("Silikon sanitarny biały 300 ml") == "home.repair"
+    assert kc("Zestaw bitów 15 szt.") == "home.repair"
+    assert kc("Silikonowa forma do muffinek") != "home.repair"

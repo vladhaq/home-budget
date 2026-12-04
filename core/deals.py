@@ -6,6 +6,7 @@
 Цены по твоим чекам (история, личная инфляция) — core/prices.py.
 """
 import configparser
+import datetime as dt
 import re
 import importlib.util
 
@@ -38,7 +39,9 @@ def telegram_state() -> dict:
     keys = bool(cfg.get("telegram", "api_id", fallback="").strip())
     session = L.SESSION.with_suffix(".session").exists()
     clock = L.remind_clock(cfg["telegram"] if cfg.has_section("telegram") else {})
-    return {"keys": keys, "session": session, "ready": keys and session, "remind_at": clock.strftime("%H:%M")}
+    chat = cfg.get("telegram", "deals_chat", fallback="").strip()  # куда напоминать; пусто — Избранное
+    return {"keys": keys, "session": session, "ready": keys and session, "remind_at": clock.strftime("%H:%M"),
+            "chat": f"«{chat}»" if chat else "Избранное"}
 
 
 def set_remind_at(hhmm: str):
@@ -156,7 +159,8 @@ def inflation(store: str = "lidl") -> dict:
 
 
 def remind(query: str, keys: list[str], store: str = "lidl") -> list[dict]:
-    """Поставить напоминания в Избранное Telegram для выбранных акций (без вопросов в терминале)."""
+    """Поставить напоминания в Telegram (Избранное или чат из [telegram] deals_chat) для выбранных акций
+    (без вопросов в терминале)."""
     L = mod()
     idx = index(store)
     deals = [d for d in src(store).search(idx, query) if L.deal_key(d) in set(keys)] if idx else []
@@ -169,6 +173,7 @@ def auto() -> dict:
     L = mod()
     today = L.today().isoformat()
     found, flyers, errors = [], 0, []
+    parse, alerts = [], {}  # газетки, чей разбор, похоже, сломался (самопроверка при обновлении)
     from core import stores
     for store in stores.deal_stores():  # выключенный магазин: газетки не качаем, о его акциях не напоминаем
         try:
@@ -179,6 +184,12 @@ def auto() -> dict:
             idx = index(store)
         if idx:
             flyers += len(idx["flyers"])
+            for slug, f in idx["flyers"].items():  # у Biedronka самопроверки нет — цены с картинок и так неточны
+                if bad := L.check_problems(f.get("check")):
+                    dates = "–".join(dt.date.fromisoformat(f[k]).strftime("%d.%m") for k in ("start", "end"))
+                    head = f"{stores.STORES[store][0]} «{f['name']}» ({dates})"
+                    parse.append(head)
+                    alerts[f"{store}|{slug}|{f.get('id')}|{f.get('size')}"] = [head + ":"] + bad
             rows = _receipt_rows(store)
             for q in src(store).watchlist():
                 usual = usual_price(rows, q)
@@ -186,8 +197,15 @@ def auto() -> dict:
     upcoming = [d for d in found if d["start"] >= today and worth(d)]
     tg = telegram_state()
     made = L.schedule_reminders(upcoming, interactive=False) if upcoming and tg["ready"] else []
+    alerted, alert_error = 0, None
+    if alerts and tg["ready"]:  # разбор сломался — сообщение в тот же чат, что напоминания (о газетке — один раз)
+        try:
+            alerted = L.notify_parse_problems(alerts)
+        except Exception as e:  # noqa: BLE001 — Telegram недоступен: предупреждение останется в журнале обновления
+            alert_error = str(e)
     return {"flyers": flyers, "deals": len(found), "upcoming": len(upcoming), "errors": errors,
-            "reminded": sum(1 for r in made if not r.get("skipped")), "telegram": tg}
+            "reminded": sum(1 for r in made if not r.get("skipped")), "telegram": tg,
+            "parse": parse, "alerted": alerted, "alert_error": alert_error}
 
 
 # ---------------------------------------------------------------- о каких акциях напоминать
@@ -361,8 +379,8 @@ def compare() -> dict:
                 rows.append(r)
 
     def titled(q, ds):  # акция, где запрос есть в самом названии (а не в соседнем тексте газетки)
-        toks = [x for x in L.fold(q).split() if len(x) > 2]
-        return [d for d in ds if all(any(L.word_matches(w, x) for w in re.findall(r"\w+", L.fold(d["title"]))) for x in toks)]
+        toks = L.search_tokens(q)
+        return [d for d in ds if all(any(L.word_matches(w, x) for w in L.search_words(d["title"])) for x in toks)]
 
     for q in dict.fromkeys(q for s in on for q in src(s).watchlist()):  # постоянные позиции из всех списков
         offers = {s: cheapest(titled(q, src(s).search(index(s), q))) if index(s) else None for s in on}

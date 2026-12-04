@@ -14,7 +14,7 @@ import statistics as st
 from collections import defaultdict
 
 from core import categories
-from core.db import connect
+from core.db import connect, get_meta
 
 # (тип, дней в периоде, допустимый интервал от–до)
 PERIODS = [("week", 7, 6, 8), ("month", 30.44, 26, 35), ("quarter", 91.3, 82, 100), ("year", 365.25, 345, 385)]
@@ -193,6 +193,29 @@ def bank_now(con) -> dict | None:
             "date": max(b["date"] for b in rows)}
 
 
+HOLD_DAYS = 14  # блокада по карте держится около недели: чек без пары в выписке старше двух недель — уже не блокада
+
+
+def holds(con) -> dict | None:
+    """Блокады, которых ещё нет среди покупок. Банк через API отдаёт только их сумму (blocked в bank_now), сами
+    операции — нет: PKO на запрос ожидающих операций отвечает ошибкой. Из суммы вычитаются чеки, оплаченные не
+    наличными и ещё не найденные в выписке (чек Lidl или Kaufland приходит сразу, операция в банке — через 1–3 дня):
+    они уже в тратах. Остаток — строка «Блокады в банке»; банк проводит операцию — она приходит покупкой,
+    а сумма блокад уменьшается сама."""
+    n = bank_now(con)
+    if not n or n["blocked"] < 0.01:
+        return None
+    syncs = json.loads(get_meta(con, "bank_syncs") or "[]")
+    at = syncs[-1] if syncs and syncs[-1][:10] == n["date"] else n["date"] + "T23:59:59"  # когда банк назвал сумму
+    since = (day(at) - dt.timedelta(days=HOLD_DAYS)).isoformat()
+    waiting = [dict(r) for r in con.execute(
+        "SELECT id, date, merchant, total FROM purchases WHERE source != 'bank' AND bank_tx_id IS NULL AND total > 0 "
+        "AND coalesce(payment_method, '') NOT IN ('cash', 'deferred') AND coalesce(status, '') != 'doubt' "
+        "AND coalesce(note, '') NOT LIKE '%оплачено:%' AND date >= ? AND date <= ? ORDER BY date", (since, at))]
+    amount = round(n["blocked"] - sum(w["total"] for w in waiting), 2)
+    return {"blocked": n["blocked"], "waiting": waiting, "amount": amount, "date": at} if amount >= 0.01 else None
+
+
 def bank_balance(con) -> tuple[float | None, str | None]:
     """Доступный остаток (для прогноза и «наличные + карта») и на какую дату."""
     n = bank_now(con)
@@ -253,6 +276,11 @@ def month_forecast(con, rec: list[dict]) -> dict:
         elif it["id"] not in fixed_ids:
             cell[1] += it["v"]
         cell[2] += it["v"]
+    if h := holds(con):  # блокады — уже потрачено, хотя покупки ещё нет
+        d, cid = day(h["date"]), K.get("hold") or K.get("other")
+        cell = spend[d.strftime("%Y-%m")][group(cid) if cid in rows else None]
+        cell[0 if d.day <= today.day else 1] += h["amount"]
+        cell[2] += h["amount"]
     months = [add_months(m0, -k).strftime("%Y-%m") for k in range(BASE_MONTHS, 0, -1)]
     months = [m for m in months if first_purchase and m >= first_purchase[:7]]
     cur = today.strftime("%Y-%m")

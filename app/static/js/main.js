@@ -184,7 +184,7 @@ document.addEventListener("click", async e => {
     const j = await dealsAction(() => post("/api/deals/remind", {q: t.dataset.q, keys: [t.dataset.remind], store: S.dealStore}), "Ставлю напоминание в Telegram…");
     if (j) {
       const r = j.made[0];
-      toast(!r ? "Акция не найдена — обнови газетки" : r.skipped ? "Напоминание уже стояло" : `Напоминание в Избранном: ${r.when}`);
+      toast(!r ? "Акция не найдена — обнови газетки" : r.skipped ? "Напоминание уже стояло" : `Напоминание в Telegram (${r.chat}): ${r.when}`);
       DEALS = null; DSEARCH = DSEARCH && {...DSEARCH, deals: (await (await fetch(`/api/deals/search?${sq()}&q=` + encodeURIComponent(DSEARCH.q))).json()).deals};
       const y = scrollY; await renderDeals(); scrollTo(0, y);
     }
