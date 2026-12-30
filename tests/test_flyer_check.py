@@ -30,6 +30,23 @@ def test_price_old_and_discount_disagree():
     for price, old, disc in ((2.99, 4.99, 40), (28.99, 32.99, 17), (11.34, 1.99, None), (1.99, 6.99, 72), (3.99, 4.99, 20)):
         L.count_deal(c, {"price": price, "old_price": old, "discount": disc, "approx": False}, [])
     assert (c["deals"], c["with_old"], c["odd"]) == (5, 5, 3)
+    # «−72%» напечатана в карточке и сходится с ценами (праздничные купоны) — не ошибка; напечатана, но не сходится — ошибка
+    c = L.new_check()
+    for price, disc in ((1.99, 72), (1.99, 60)):
+        L.count_deal(c, {"price": price, "old_price": 6.99, "discount": disc, "approx": False, "printed": True}, [])
+    assert (c["with_old"], c["odd"]) == (2, 1)
+
+
+def test_printed_discount_without_old_price():
+    """Скидка напечатана, а «было» не нашлось у многих — поменялась его запись. «1 + 1» — без «было», это не ошибка."""
+    c = L.new_check()
+    for old, bundle in ((4.99, False), (None, False), (None, True)):
+        L.count_deal(c, {"price": 2.99, "old_price": old, "discount": 40, "approx": False, "printed": True,
+                         "bundle": bundle}, [])
+    assert (c["printed"], c["no_old"]) == (2, 1)
+    assert L.check_problems(dict(HEALTHY, printed=120, no_old=10)) == []
+    assert L.check_problems(dict(HEALTHY, printed=120, no_old=80)) == [
+        "скидка напечатана, а «было» не нашлось у 80 из 120"]
 
 
 def test_flyer_check_counts_unit_price_agreement():
@@ -38,7 +55,7 @@ def test_flyer_check_counts_unit_price_agreement():
         [250, 300, 350, 350, "INNY\nSer\n150 g\n100 g = 3,33"], [250, 360, 330, 410, "2,00"]]}
     flyer = {"name": "Gazetka", "start": "2030-10-12", "end": "2030-10-14", "products": [], "pages": [page]}
     assert L.flyer_check(flyer, "test") == {"blocks": 4, "deals": 2, "no_price": 0, "approx": 0, "unit": 2, "unit_ok": 1,
-                                            "with_old": 0, "odd": 0}
+                                            "with_old": 0, "odd": 0, "font": 0, "font_ok": 0, "printed": 0, "no_old": 0}
 
 
 def test_broken_flyer_warns_in_update_and_telegram_once(monkeypatch, tmp_path):
@@ -65,3 +82,20 @@ def test_broken_flyer_warns_in_update_and_telegram_once(monkeypatch, tmp_path):
     assert len(sent) == 2
     idx["flyers"]["gazetka-test"]["check"] = HEALTHY
     assert update.step_deals(None)[0] == "ok"
+
+
+def test_price_font_share():
+    """Цена акции набрана шрифтом цены почти всегда; доля упала — сменился шаблон газетки, разбор перешёл на запасной
+    способ (по виду строк) — повод проверить."""
+    page = {"w": 468, "h": 791, "blocks": [
+        [20, 300, 120, 350, "TESTOWA\nMargaryna\n400 g\n1 kg = 21,23", [["LidlFontCondPro-Bold", 8]] * 4],
+        [20, 360, 100, 410, "8,49", [["LidlFontPrice-Pt", 40]]]]}
+    flyer = {"name": "Gazetka", "start": "2030-10-12", "end": "2030-10-14", "products": [], "pages": [page]}
+    c = L.flyer_check(flyer, "test")
+    assert (c["font"], c["font_ok"]) == (1, 1)
+    page["blocks"][1][5] = [["InnyFont-Bold", 40]]
+    c = L.flyer_check(flyer, "test")
+    assert (c["deals"], c["font"], c["font_ok"]) == (1, 1, 0)
+    assert L.check_problems({"deals": 30, "no_price": 0, "approx": 0, "unit": 20, "unit_ok": 20, "font": 30, "font_ok": 3}) \
+        == ["цена набрана шрифтом цены только у 3 из 30 — мог поменяться шаблон газетки"]
+    assert L.check_problems({"deals": 30, "no_price": 0, "approx": 0, "unit": 20, "unit_ok": 20, "font": 30, "font_ok": 29}) == []

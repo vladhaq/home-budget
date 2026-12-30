@@ -30,7 +30,7 @@ DATA = ROOT / "data"
 INDEX = DATA / "index.json"
 SENT = DATA / "reminders.json"
 HISTORY = DATA / "price_history.json"
-VER = 2  # формат индекса: 2 — блоки PDF разрезаны по колонкам (старые газетки перечитываются)
+VER = 3  # формат индекса: 2 — блоки PDF разрезаны по колонкам, 3 — со шрифтами строк (старые газетки перечитываются)
 ALERTS = DATA / "parse_alerts.json"  # о каких газетках уже писали, что разбор сломался
 WATCH = ROOT / "постоянные_позиции.txt"
 CONFIG = ROOT / "config.ini"
@@ -105,7 +105,8 @@ def extract_pdf(url: str, split_columns: bool = False) -> list[dict]:
 
 
 def read_pages(path, split_columns: bool = False) -> list[dict]:
-    """Текстовые блоки страниц PDF: [x0, y0, x1, y1, текст]. split_columns — резать блок по колонкам (Kaufland, Lidl)."""
+    """Текстовые блоки страниц PDF: [x0, y0, x1, y1, текст, шрифты строк]. split_columns — резать блок по колонкам
+    (Kaufland, Lidl)."""
     pages = []
     with pymupdf.open(path) as doc:
         for pg in doc:
@@ -116,10 +117,24 @@ def read_pages(path, split_columns: bool = False) -> list[dict]:
     return pages
 
 
+def line_style(ln: dict) -> list:
+    """Шрифт и кегль строки — по самому крупному её фрагменту: [«LidlFontPrice-Pt», 40]."""
+    spans = [s for s in ln["spans"] if s["text"].strip()] or ln["spans"]
+    big = max(spans, key=lambda s: s.get("size", 0), default=None)
+    return [big.get("font", ""), round(big.get("size", 0))] if big else ["", 0]
+
+
 def block_of(b: dict, lines: list) -> list:
+    """[x0, y0, x1, y1, текст, шрифты]: шрифты — [шрифт, кегль] на каждую строку текста (text.split("\\n"))."""
     box = b["bbox"] if len(lines) == len(b["lines"]) else [f(ln["bbox"][k] for ln in lines) for k, f in
                                                             enumerate((min, min, max, max))]
-    return [round(v) for v in box] + ["\n".join("".join(s["text"] for s in ln["spans"]) for ln in lines).strip()]
+    # строка PDF бывает с «\n» внутри («Oficjalny dostawca \n») — шрифт на каждую строку получившегося текста
+    rows = [(part, line_style(ln)) for ln in lines for part in "".join(s["text"] for s in ln["spans"]).split("\n")]
+    while rows and not rows[0][0].strip():  # пустые строки по краям текст и так теряет (strip) — и шрифты с ними
+        rows.pop(0)
+    while rows and not rows[-1][0].strip():
+        rows.pop()
+    return [round(v) for v in box] + ["\n".join(t for t, _ in rows).strip(), [st for _, st in rows]]
 
 
 def column_blocks(b: dict, gap: float = 40) -> list[list]:
@@ -316,6 +331,28 @@ def to_float(s: str):
     return float(s.replace("*", "").replace("?", "").replace(",", ".")) if s else None
 
 
+# Газетки верстают по шаблонам, и роль текста задана шрифтом: крупная цена акции Lidl — LidlFontPrice-Pt/-WoPt,
+# «было» («5,99*») — LidlFontPro-Book, название — LidlFontCondPro-Bold. По шрифту цена надёжнее, чем по виду строки
+PRICE_FONT = "LidlFontPrice"
+
+
+def styles_of(b) -> list | None:
+    """Шрифты строк блока — [шрифт, кегль] на каждую строку b[4].split("\\n"); None — индекс старого формата,
+    тестовые блоки, распознанные картинки (Biedronka)."""
+    st = b[5] if len(b) > 5 else None
+    return st if st and len(st) == len(b[4].split("\n")) else None
+
+
+def font_numbers(blocks: list, font: str, same: bool = True) -> list[float]:
+    """Цены строками в блоках, набранные шрифтом font (same=False — любым другим). Блоки без шрифтов не в счёт."""
+    out = set()
+    for b in blocks:
+        for ln, st in zip(b[4].split("\n"), styles_of(b) or []):
+            if st[0].startswith(font) == same and PRICE_RE.match(ln.strip()):
+                out.add(to_float(ln.strip()))
+    return sorted(out)
+
+
 def is_product_block(b) -> bool:
     """Блок-карточка товара: несколько строк, вес/объём или цена за кг."""
     lines = [ln.strip() for ln in b[4].splitlines() if ln.strip()]
@@ -418,13 +455,15 @@ def size_of(hit_text: str) -> str | None:
     return None
 
 
-def own_price(hit_text: str, prices: list, old) -> float | None:
+def own_price(hit_text: str, prices: list, old, inside: list | None = None) -> float | None:
     """Цена акции, которую подтверждает блок самого товара. В карточку попадают и ценники соседей, а самая низкая
     цена — не всегда своя (Kinder Crispy брал 7,89 соседнего Duplo, бублик — 1,19 булки). Свидетельства: цена строкой
     в самом блоке («100 g = 2,49 / 1,99»); цена карточки, что сходится с ценой за кг/л из блока × фасовка; цена
-    карточки, названная в тексте блока («Cena za 1 szt. przy zakupie 2 szt.: 3,49/szt.»). Обычная цена — не она."""
-    lines = [ln.strip() for ln in hit_text.splitlines()]
-    inside = [p for p in (to_float(ln) for ln in lines if PRICE_RE.match(ln)) if p != old]
+    карточки, названная в тексте блока («Cena za 1 szt. przy zakupie 2 szt.: 3,49/szt.»). Обычная цена — не она.
+    inside — цены строками в самом блоке, если их уже отобрали по шрифту."""
+    if inside is None:
+        inside = [to_float(ln.strip()) for ln in hit_text.splitlines() if PRICE_RE.match(ln.strip())]
+    inside = [p for p in inside if p != old]
     if inside:
         return inside[0]
     cands = [p for p in prices if p != old]
@@ -443,12 +482,22 @@ def own_price(hit_text: str, prices: list, old) -> float | None:
 OLD_RX = r"(?:przed obniżką|poza promocją|najniższa cena z 30 dni)[^:]*:\s*(?:1 kg = |1 l = )?(\d+,\d{2})"
 
 
-def confirmed(hit_text: str, cell: list) -> bool:
-    """Цены карточки подтверждает описание товара: среди них есть «было» из описания или своя цена (own_price)."""
-    m = re.search(OLD_RX, hit_text.lower())
-    old = to_float(m.group(1)) if m else None
+def card_prices(hit: list, cell: list) -> tuple[list, list, list | None, bool]:
+    """Цены карточки: (все, кандидаты в цену акции, цены строками в блоке товара, по шрифту ли). Если карточка
+    со шрифтами и в ней есть цены шрифтом цены — кандидаты только они (не «было» и не цены другим шрифтом);
+    иначе — как раньше, все цены строками."""
     prices = sorted({to_float(ln.strip()) for b in cell for ln in b[4].splitlines() if PRICE_RE.match(ln.strip())})
-    return (old is not None and old in prices) or own_price(hit_text, prices, old) is not None
+    if all(styles_of(b) for b in cell) and (by_font := font_numbers(cell, PRICE_FONT)):
+        return prices, by_font, font_numbers([hit], PRICE_FONT), True
+    return prices, prices, None, False
+
+
+def confirmed(hit: list, cell: list) -> bool:
+    """Цены карточки подтверждает описание товара: среди них есть «было» из описания или своя цена (own_price)."""
+    m = re.search(OLD_RX, hit[4].lower())
+    old = to_float(m.group(1)) if m else None
+    prices, promos, inside, _ = card_prices(hit, cell)
+    return (old is not None and old in prices) or own_price(hit[4], promos, old, inside) is not None
 
 
 def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
@@ -473,7 +522,7 @@ def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
         # своей карточки («5 + 3 gratis / 4,79 / Carlsberg … Cena poza promocją: 4,79»), а под ним — плашка
         # следующей. Решает цена, которую подтверждает само описание
         lower = grow_cell([b for b in pool if b is hit or b[3] > hit[1]], hit, h, links=under, w=page.get("w"))
-        if confirmed(hit[4], lower) or not confirmed(hit[4], cell):
+        if confirmed(hit, lower) or not confirmed(hit, cell):
             cell = lower
     text = "\n".join(b[4] for b in sorted(cell, key=lambda b: (b[1], b[0])))
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -489,9 +538,10 @@ def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
     m = own_old or re.search(OLD_RX, own.lower())
     if m:
         old = to_float(m.group(1))
-    prices = sorted({to_float(ln) for ln in lines if PRICE_RE.match(ln)})
+    # кандидаты в цену акции — цены шрифтом цены, если карточка со шрифтами (иначе все цены строками, как раньше)
+    prices, promos, inside, by_font = card_prices(hit, cell)
     discounts = [int(x) for x in re.findall(r"(?:-\s?|taniej o\s*)(\d{1,2})\s?%", text, re.I)]
-    promo = own_price(hit[4], prices, old)
+    promo = own_price(hit[4], promos, old, inside)
     sure = promo is not None
     if sure:
         if not own_old:
@@ -502,9 +552,17 @@ def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
     else:
         # иначе — самая низкая цена карточки; ниже обычной из блока товара, если такая есть (28,99 утки над индейкой,
         # у которой «было» 14,99)
-        below = [p for p in prices if p != old and not (own_old and p >= old)]
-        promo = next(iter(below or [p for p in prices if p != old]), None)
-        if old is None and len(prices) >= 2:
+        below = [p for p in promos if p != old and not (own_old and p >= old)]
+        # но сначала — та, что сходится с «было» из блока товара и напечатанной скидкой (гауда 15,99 при 29,89 и «−46%»,
+        # а не 2,99 камамбера под ней)
+        exact = [(abs((1 - p / old) * 100 - d), p) for p in below for d in discounts if own_old and p < old]
+        exact = [p for diff, p in sorted(exact) if diff <= 1.5]
+        promo = next(iter(exact or below or [p for p in promos if p != old]), None)
+        if old is None and by_font:
+            # «было» набрано своим шрифтом («5,99*»), а не шрифтом цены: крупная цена соседа — не «было»
+            olds = [p for p in font_numbers(cell, PRICE_FONT, same=False) if promo is None or p > promo]
+            old = olds[-1] if olds else None
+        elif old is None and len(prices) >= 2:
             old = prices[-1]
     approx = False
     if promo is None and flyer.get("products"):
@@ -526,7 +584,8 @@ def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
         eff = round(base * n / (n + extra) + (0.01 * extra / (n + extra) if kind == "za grosz" else 0), 2) if base else None
         # цена, «было» и скидка карточки сходятся между собой (масло 2,99 при 4,99 и «−40%») — цена точная
         fits = bool(promo and old and promo < old and any(abs((1 - promo / old) * 100 - d) <= 1.5 for d in discounts))
-        if not ((sure or fits) and eff and abs(promo - eff) / eff > 0.1):  # с «1 + 1» не сходится — плашка соседа
+        # с «1 + 1» не сходится — плашка соседа (у сошедшейся карточки — строже: гауда 15,99 «−46%» и «1 + 1» = 14,95)
+        if not ((sure or fits) and eff and abs(promo - eff) / eff > (0.03 if fits else 0.1)):
             bundle = {"n": n, "extra": extra, "kind": kind, "base": base}
             if eff:
                 if not sure and (promo is None or promo >= base or abs(promo - eff) / eff > 0.1):
@@ -541,6 +600,10 @@ def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
             promo, approx = expected, True
 
     conditions = []
+    if bm and not bundle:  # «1 + 1» соседа — с ней чужой и её «Aktywuj kupon»
+        own = "\n".join(b[4] for b in sorted(cell, key=lambda b: (b[1], b[0])) if b is hit or not (
+            is_description(b) or re.search(r"\d\s*\+\s*\d\s*(gratis|za grosz)", b[4].lower())))
+        own_lines = [ln.strip() for ln in own.splitlines() if ln.strip()]
     flat = re.sub(r"\s+", " ", own.lower())
     if "aktywuj kupon" in flat or "lidl plus" in flat:
         conditions.append("нужен купон Lidl Plus (активировать в приложении)")
@@ -611,7 +674,7 @@ def build_deal(flyer: dict, slug: str, pno: int, page: dict, hit: list) -> dict:
 
     return {"title": title_of(hit[4]), "price": promo, "approx": approx, "old_price": old,
             "size": size, "unit": unit, "unit_price": unit_price, "unit_regular": unit_regular,
-            "discount": discount, "supercena": "supercena" in low,
+            "discount": discount, "printed": discount in discounts and not bundle, "supercena": "supercena" in low,
             "conditions": list(dict.fromkeys(conditions))[:4],
             "start": dates[0].isoformat(), "end": dates[1].isoformat(),
             "flyer": flyer["name"], "slug": slug, "page": pno + 1,
@@ -685,27 +748,38 @@ def search(index: dict, query: str, include_past=False) -> list[dict]:
 # ---------------------------------------------------------------- самопроверка разбора
 
 def new_check() -> dict:
-    return {"blocks": 0, "deals": 0, "no_price": 0, "approx": 0, "unit": 0, "unit_ok": 0, "with_old": 0, "odd": 0}
+    return {"blocks": 0, "deals": 0, "no_price": 0, "approx": 0, "unit": 0, "unit_ok": 0, "with_old": 0, "odd": 0,
+            "font": 0, "font_ok": 0, "printed": 0, "no_old": 0}
 
 
-def count_deal(c: dict, d: dict, expected: list):
+def count_deal(c: dict, d: dict, expected: list, font_prices: list | None = None):
     """В самопроверку: акция d; expected — цены, которых ждём по цене за кг/л из описания (пусто — её нет).
     odd — цена, «было» и скидка не сходятся между собой (цена не ниже «было», напечатанная скидка расходится с ценами
-    больше чем на 3 п. п., скидка от 70%): так бывает, когда они взяты у разных товаров. Этот признак не зависит от
+    больше чем на 3 п. п., скидка от 70%, которой в карточке нет, — напечатанная «−72%» перед праздниками бывает
+    настоящей): так бывает, когда они взяты у разных товаров. Этот признак не зависит от
     того, как выбрана цена (сверка с ценой за кг — зависит: по ней цену и выбирают)."""
     c["deals"] += 1
     if d["price"] is None:
         c["no_price"] += 1
         return
     c["approx"] += bool(d["approx"])
+    # напечатана скидка — рядом есть и «было»; не нашлось — поменялась его запись («1+1», «второй −60%» — не в счёт)
+    if d.get("printed") and not d.get("bundle"):
+        c["printed"] += 1
+        c["no_old"] += not d["old_price"]
     if d["old_price"]:
         p, old, disc = d["price"], d["old_price"], d["discount"]
         pct = (1 - p / old) * 100
         c["with_old"] += 1
-        c["odd"] += p >= old or bool(disc and abs(disc - pct) > 3) or pct >= 70
+        c["odd"] += p >= old or bool(disc and abs(disc - pct) > 3) or (pct >= 70 and not d.get("printed"))
     if expected:
         c["unit"] += 1
         c["unit_ok"] += any(p and abs(p - e) / e <= 0.12 for p in (d["price"], d["old_price"]) for e in expected)
+    # font_prices — цены, набранные на странице шрифтом цены (None — у страницы нет шрифтов): цена акции должна быть
+    # среди них. Вычисленная (≈, «1 + 1») — нет, её не считаем
+    if font_prices is not None and not d["approx"]:
+        c["font"] += 1
+        c["font_ok"] += any(abs(d["price"] - p) < 0.006 for p in font_prices)
 
 
 def flyer_check(flyer: dict, slug: str) -> dict:
@@ -715,13 +789,14 @@ def flyer_check(flyer: dict, slug: str) -> dict:
     c = new_check()
     for pno, page in enumerate(flyer["pages"]):
         c["blocks"] += len(page["blocks"])
+        fonts = font_numbers(page["blocks"], PRICE_FONT) if any(styles_of(b) for b in page["blocks"]) else None
         for b in page["blocks"]:
             if not is_product_block(b) or is_legal(b[4]) or is_date_block(b[4]) or not looks_like_food_offer(b[4]):
                 continue
             d = build_deal(flyer, slug, pno, page, b)
             m, qty = UNIT_PRICE_RE.search(b[4].lower()), pack_qty(d["size"], d["unit"])
             per = to_float(m.group(2)) * (10 if m.group(1).startswith("100") else 1) if m else None
-            count_deal(c, d, [per * qty] if per and qty else [])
+            count_deal(c, d, [per * qty] if per and qty else [], fonts)
     return c
 
 
@@ -745,6 +820,14 @@ def check_problems(check: dict | None) -> list[str]:
     odd, with_old = check.get("odd", 0), check.get("with_old", 0)
     if odd >= 8 and odd > 0.05 * with_old:  # исправный разбор: 0–3% (старый разбор Lidl до 4.12 — ~8%)
         out.append(f"цена, «было» и скидка не сходятся между собой у {odd} из {with_old}")
+    # исправный разбор — 0–8%; Kaufland начал печатать «3,29 *» с пробелом — «было» терялось у 67%
+    if check.get("printed", 0) >= 20 and check["no_old"] > 0.25 * check["printed"]:
+        out.append(f"скидка напечатана, а «было» не нашлось у {check['no_old']} из {check['printed']}")
+    # цена акции набрана своим шрифтом (Lidl — 94% акций, Kaufland — 98%); упало — поменялся шаблон газетки, и разбор
+    # перешёл на запасной способ — по виду строк
+    font, font_ok = check.get("font", 0), check.get("font_ok", 0)
+    if font >= 10 and font_ok < 0.8 * font:
+        out.append(f"цена набрана шрифтом цены только у {font_ok} из {font} — мог поменяться шаблон газетки")
     return out
 
 

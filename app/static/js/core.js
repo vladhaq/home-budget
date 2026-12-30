@@ -1,5 +1,5 @@
 // Состояние, оформление, фильтры, выбор категории. Файлы — обычные скрипты с общей областью видимости,
-// подключаются по порядку (core → overview → pages → deals → settings → main); main.js запускает load().
+// подключаются по порядку (core → overview → pages → deals → settings → analytics → year → stories3d → stories → main); main.js запускает load().
 const MONTHS = LANG === "en"
   ? ["January","February","March","April","May","June","July","August","September","October","November","December"]
   : ["январь","февраль","март","апрель","май","июнь","июль","август","сентябрь","октябрь","ноябрь","декабрь"];
@@ -24,6 +24,7 @@ const ICON = {
   eye: SVG('<path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>'),
   eyeOff: SVG('<path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/><path d="M4 20 20 4"/>'),
   overview: SVG('<path d="M4 20h16"/><path d="M7 16v-5"/><path d="M12 16V6"/><path d="M17 16v-8"/>'),
+  year: SVG('<path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M8 5.5H4.5c0 3 1.2 4.7 3.8 5M16 5.5h3.5c0 3-1.2 4.7-3.8 5"/><path d="M12 13v4M8.5 20h7M10 17h4v3"/>'),
   bank: SVG('<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 10h18"/><path d="M7 15h4"/>'),
   cash: SVG('<path d="M4 7.5V7a2 2 0 0 1 2-2h11"/><rect x="3" y="7.5" width="18" height="12" rx="2.5"/><path d="M16.5 13.5h.01"/>'),
   unknown: SVG('<circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.6 2.3c-.8.4-1.2 1-1.2 1.8v.3"/><path d="M12 17h.01"/>'),
@@ -41,6 +42,7 @@ const ICON = {
 // разделы — как чаты: цвета аватаров Telegram
 const PAGES = [
   {k: "overview", t: "Обзор", c: ["#72d5fd", "#2a9ef1"]}, {k: "analytics", t: "Аналитика", c: ["#ffb199", "#ff6f91"]},
+  {k: "year", t: "Итоги года", short: "Итоги", c: ["#ff9ad5", "#e0559f"]},
   {k: "bank", t: "Банк", c: ["#a0de7e", "#54cb68"]},
   {k: "cash", t: "Наличные", c: ["#ffcd6a", "#ffa85c"]}, {k: "deals", t: "Скидки", c: ["#e0a2f3", "#d669ed"]}, {k: "unknown", t: "Неопознанные", short: "Неопозн.", c: ["#ff885e", "#ff516a"]},
   {k: "categories", t: "Категории", c: ["#82b1ff", "#665fff"]}, {k: "settings", t: "Настройки", c: ["#53edd6", "#28c9b7"]}];
@@ -191,7 +193,7 @@ document.addEventListener("pointerdown", e => {  // «волна» от точк
 let REFUNDS = {};  // id покупки -> её возвраты на карту
 async function load() {
   D = await (await fetch("/api/data")).json();
-  WALLET = null; ANALYTICS = null;
+  WALLET = null; ANALYTICS = null; YEAR = null;
   CAT = {}; KIDS = {}; REFUNDS = {};
   for (const c of D.categories) { CAT[c.id] = c; (KIDS[c.parent_id ?? 0] ??= []).push(c); }
   for (const p of D.purchases) if (p.refund_of) (REFUNDS[p.refund_of] ??= []).push(p);

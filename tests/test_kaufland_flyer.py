@@ -23,6 +23,48 @@ def test_big_price_formats():
     assert K.big_prices(["tylko", "104", "10490", "90"])[0] == [104.9]
 
 
+def test_starred_old_price():
+    """«3,29 *» (с пробелом) — «было»; «* cena przed obniżką» под «(=1 kg 12,45)» — сноска к нему, а не к цене за кг.
+    Из двух скидок рядом — та, что сходится с ценами (слева — соседа)."""
+    blocks = [[28, 416, 101, 474, "INNY\nSerek\n200 g opakowanie\n(=1 kg 24,95)\n* cena przed obniżką"],
+              [110, 423, 158, 446, "-31%"], [113, 457, 155, 488, "499\n99"], [137, 446, 160, 456, "7,29 *"],
+              [104, 417, 162, 447, "-31%"],
+              [194, 416, 258, 474, "TESTOWY\nSer topiony\n130 g opakowanie\n(=1 kg 23,00)"],
+              [290, 423, 338, 446, "-18%"], [294, 457, 335, 488, "299\n99"], [317, 446, 340, 456, "3,65 *"],
+              [194, 476, 257, 483, "* cena przed obniżką"]]
+    for name, want in (("INNY", (4.99, 7.29, 31)), ("TESTOWY", (2.99, 3.65, 18))):
+        d = deal(blocks, name)
+        assert (d["price"], d["old_price"], d["discount"], d["printed"]) == (*want, True)
+    # «799 / 13,49*» одним блоком — «было» этой цены; цена за кг — не «было»
+    d = deal([[366, 654, 434, 724, "TESTOWA\nKarma\n4 x 85 g\nopakowanie\n(z kartą =100 g 2,35)"],
+              [459, 661, 520, 695, "799\n13,49*"]], "TESTOWA")
+    assert (d["price"], d["old_price"], d["discount"]) == (7.99, 13.49, 41)
+    # цены со звёздочкой без крупной цены — не цена акции
+    assert deal([[20, 400, 90, 470, "TESTOWE\nCiastka\nróżne rodzaje\n200 g opakowanie"],
+                 [100, 440, 130, 450, "15,99 *"]], "TESTOWE")["price"] is None
+
+
+def test_second_product_unit_price_and_group_percent():
+    """«(przy 2 opak. =1 kg 14,51)» — цена при покупке двух: 3,99. Ценник 9,99 над «WSZYSTKIE ŚLEDZIE −30%» — шинки
+    слева, а не групповой акции."""
+    assert abs(K.expected_prices("Ciasto\n275 g opakowanie\n(przy 2 opak. =1 kg 14,51)\n(cena reg. =1 kg 23,60)")[0][0]
+               - 3.99) < 0.01
+    blocks = [[298, 412, 347, 517, "TESTOWA\nSzynka\nopakowanie\nvacuum\n1 kg"],
+              [477, 495, 534, 537, "do 3 kg\n999\n15,95*"],
+              [319, 575, 535, 633, "WSZYSTKIE\nŚLEDZIE\nZ NASZEJ LADY\n-30%"]]
+    d = deal(blocks, "TESTOWA")
+    assert (d["price"], d["old_price"]) == (9.99, 15.95) and deal(blocks, "ŚLEDZIE")["price"] is None
+
+
+def test_bundle_beside_its_product():
+    """«KUP 1+1 GRATIS» слева от описания, на его высоте, — его плашка, а не товара ниже."""
+    blocks = [[40, 298, 104, 349, "GRATIS\n1+1"], [124, 324, 150, 342, "Testowe kiwi\nsztuka"],
+              [150, 407, 230, 461, "Testowe\ngrzyby\nluzem\n1 kg\n* cena przed \nobniżką"],
+              [209, 519, 250, 551, "999\n99"], [228, 508, 255, 518, "15,99 *"], [197, 479, 259, 510, "-37%"]]
+    assert deal(blocks, "kiwi")["bundle"] and not deal(blocks, "grzyby")["bundle"]
+    assert deal(blocks, "grzyby")["old_price"] == 15.99
+
+
 def test_app_coupon_price_above_its_description():
     """Купон в приложении: «1 za 16,99 zł» и «Cena standardowa art. 19,99 zł» — над описанием своего товара, «Kuponu
     można użyć…» и «AKTYWUJ KUPON» — под ним, ниже — купон следующего. «50 gr» — цена 0,50."""
@@ -178,7 +220,18 @@ def test_pdf_block_cut_into_columns():
         return {"bbox": (x0, y0, x1, y1), "spans": [{"text": text}]}
     merged = {"bbox": (271, 699, 424, 735), "lines": [line(393, 715, 424, 724, "Ananas"), line(393, 725, 416, 733, "sztuka"),
                                                        line(271, 699, 341, 735, "29 99")]}
-    assert L.column_blocks(merged) == [[271, 699, 341, 735, "29 99"], [393, 715, 424, 733, "Ananas\nsztuka"]]
+    assert [b[:5] for b in L.column_blocks(merged)] == [[271, 699, 341, 735, "29 99"],
+                                                       [393, 715, 424, 733, "Ananas\nsztuka"]]
     badge = {"bbox": (268, 630, 344, 694), "lines": [line(319, 683, 344, 693, "39,99"), line(269, 682, 299, 688, "cena przed"),
                                                       line(268, 630, 343, 669, "25%")]}
-    assert L.column_blocks(badge) == [[268, 630, 344, 694, "39,99\ncena przed\n25%"]]
+    assert [b[:5] for b in L.column_blocks(badge)] == [[268, 630, 344, 694, "39,99\ncena przed\n25%"]]
+
+
+def test_big_price_only_in_price_font():
+    """Крупная цена Kaufland набрана Kaufland-Heavy («tylko / 399 / 99», копейки мельче). Число другим шрифтом рядом
+    с описанием («1400 / pkt» — баллы) — не цена 14,00. Без шрифтов (индекс старого формата) — по виду строк, как раньше."""
+    desc = [40, 100, 120, 140, "TESTOWY\nNapój\n0,5 l butelka", [["Kaufland-Bold+", 9]] * 3]
+    points = [40, 142, 80, 160, "1400\npkt", [["Kaufland-Medium", 12], ["Kaufland-Medium", 8]]]
+    tag = [128, 110, 180, 140, "tylko\n399\n99", [["Kaufland-Bold", 10], ["Kaufland-Heavy", 32], ["Kaufland-Heavy", 16]]]
+    assert deal([desc, points, tag], "Napój")["price"] == 3.99
+    assert deal([b[:5] for b in (desc, points, tag)], "Napój")["price"] == 14.0

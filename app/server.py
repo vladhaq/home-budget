@@ -551,6 +551,13 @@ def analytics_report():
     return jsonify(analytics.report())
 
 
+@app.get("/api/year")
+def year_report():
+    """Итоги года ?y=2026; без года — текущий (в январе — прошлый)."""
+    from core import year
+    return jsonify(year.report(request.args.get("y", type=int)))
+
+
 @app.post("/api/analytics/mark")
 def analytics_mark():
     from core import analytics
