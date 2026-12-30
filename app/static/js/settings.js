@@ -78,7 +78,7 @@ async function checkBiedronkaSession(net) {
   }
 }
 // разделы настроек сворачиваются; что открыто — запоминается (по умолчанию открыты обновление, магазины и источники)
-Object.assign(SECT_DEFAULT, {update: true, stores: true, sources: true, schedule: false, lang: false, program: false, hidden: false, journal: false});
+Object.assign(SECT_DEFAULT, {update: true, stores: true, sources: true, schedule: false, year: false, lang: false, program: false, hidden: false, journal: false});
 
 // Biedronka: подключение сессии из Chrome через расширение «Budget Browser Connector»
 function biedronkaBox() {
@@ -199,6 +199,9 @@ function drawSettings() {
     section("stores", "Магазины", onStores.length ? `учитываются: ${esc(onStores.join(", "))}` : "все выключены", storesBox()) +
     section("sources", "Источники", srcBad ? `<span class="up">с ошибкой: ${srcBad}</span>` : srcWarn ? `<span class="warn">с замечаниями: ${srcWarn}</span>` : "все в порядке", srcBody) +
     section("schedule", "Автозапуск", sch.loading ? "" : sch.installed ? `каждый день в ${esc(sch.time || "?")}` : "выключен", schedBody) +
+    section("year", "Итоги года", yearSeason() ? "сейчас в меню" : "в меню с 16 декабря по 15 января", `<div class="updbox">
+      <span>Вкладка видна в меню с 16 декабря по 15 января. Открыть итоги можно в любое время.</span>
+      <span><button class="chip" data-page="year">Открыть итоги</button></span></div>`) +
     section("lang", "Язык · Language", LANG === "en" ? "English" : "Русский", `<div class="updbox">
       <span data-notr>Язык интерфейса и напоминаний в Telegram · Interface and Telegram reminders language</span>
       <span data-notr><button class="chip ${LANG === "ru" ? "on" : ""}" data-setlang="ru">Русский</button>

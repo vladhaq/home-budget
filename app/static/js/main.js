@@ -5,8 +5,10 @@ const when = d => !d ? "" : d.slice(0, 10) === today() ? (d.slice(11, 16) || "с
 function renderNav(unknownCount, setWarn) {
   const nDoubt = D.purchases.filter(p => p.status === "doubt").length;
   const nav = document.getElementById("nav"), ul = D.meta.update_last, lp = D.meta.last_purchase, lm = lp ? lp.slice(0, 7) : null;
-  let monthSpent = 0;
-  if (lm) for (const p of D.purchases) if (p.date.startsWith(lm)) for (const it of p.items) if (isExp(it)) monthSpent += net(it);
+  let monthSpent = 0, yearSpent = 0;
+  if (lm) for (const p of D.purchases) if (p.status !== "doubt" && p.date.startsWith(lm.slice(0, 4))) for (const it of p.items) if (isExp(it)) {
+    yearSpent += net(it); if (p.date.startsWith(lm)) monthSpent += net(it);
+  }
   const info = {
     overview: {s: lm ? `${MONTHS[+lm.slice(5) - 1]}: ${zl(monthSpent)}` : "покупок пока нет", tm: when(lp)},
     bank: {s: !D.meta.bank_last_date ? "не подключён" : D.meta.bank_last_date === today() ? "выписка за сегодня"
@@ -14,6 +16,7 @@ function renderNav(unknownCount, setWarn) {
            bd: D.meta.bank_days_left != null && D.meta.bank_days_left <= 21 ? `<span class="badge red">!</span>` : ""},
     cash: {s: WALLET && WALLET.start ? `на руках ${zl(WALLET.balance)}` : "наличные на руках"},
     analytics: {s: ANALYTICS ? `прогноз месяца: ${zl(ANALYTICS.month.forecast)}` : "прогноз, календарь, регулярное"},
+    year: {s: lm ? `${lm.slice(0, 4)}: ${zl(yearSpent)}` : "покупок пока нет"},
     deals: {s: !(D.meta.deal_stores || []).length ? "магазины выключены" : !D.meta.deals ? `газетки ${D.meta.deal_stores.map(k => STORE_NAME[k]).join(" и ")}`
               : D.meta.deals.deals ? `${D.meta.deals.deals} акций на твои позиции`
               : `газеток: ${D.meta.deals.flyers}, на позиции акций нет`, tm: D.meta.deals ? when(D.meta.deals.updated || "") : "",
@@ -34,6 +37,9 @@ function renderNav(unknownCount, setWarn) {
         <span class="s"></span><span class="tm"></span><span class="bd"></span>`;
       nav.appendChild(b);
     }
+    if (P.k === "year") b.hidden = !yearSeason() && S.page !== "year";  // до прокрутки: у скрытой нет места
+    if (S.page === P.k && !b.classList.contains("on"))  // на телефоне панель прокручивается: выбранный раздел — на виду
+      nav.scrollTo({left: b.offsetLeft - (nav.clientWidth - b.offsetWidth) / 2, behavior: REDUCED.matches ? "auto" : "smooth"});
     b.classList.toggle("on", S.page === P.k);
     for (const [cls, html] of [["s", info[P.k].s], ["tm", info[P.k].tm], ["bd", info[P.k].bd]]) {
       const el = b.querySelector("." + cls);
@@ -55,11 +61,11 @@ function render() {
     <button class="linkbtn" data-page="settings">${updRunning() ? `<span class="spin"></span>идёт обновление`
       : ul ? `обновлено ${dtf(ul.finished)} ${ul.status === "error" ? `<span class="up">✗ ошибка</span>` : ul.status === "warn" ? `<span class="warn">!</span>` : "✓"}`
       : `<span class="warn">ещё не обновлялось</span>`}</button>`;
-  if (["settings", "deals", "analytics"].includes(S.page)) document.getElementById("filters").innerHTML = "";  // фильтры там ни к чему
+  if (["settings", "deals", "analytics", "year"].includes(S.page)) document.getElementById("filters").innerHTML = "";  // фильтры там ни к чему
   else renderFilters();
   CHART_ANIM = S.anim;
   const done = ({overview: renderOverview, bank: renderBank, cash: renderCash, unknown: renderUnknown, categories: renderCategories,
-    settings: renderSettings, deals: renderDeals, analytics: renderAnalytics})[S.page]();
+    settings: renderSettings, deals: renderDeals, analytics: renderAnalytics, year: renderYear})[S.page]();
   if (S.anim) { S.anim = false; Promise.resolve(done).then(() => animateEnter(document.getElementById("main"))); }
   updateSavebar();
 }
@@ -234,6 +240,10 @@ document.addEventListener("click", async e => {
     const y = scrollY; CHART_ANIM = true; renderOverview(); scrollTo(0, y); return;
   }
   if ("rmark" in t.dataset) { await markRecurring(t.dataset.rkey, t.dataset.rmark); return; }
+  if (t.dataset.year) { S.year = +t.dataset.year; S.anim = true; render(); return; }
+  if (t.dataset.ygo) { yearGo(t.dataset.ygo); return; }
+  if (t.dataset.yday) { yearGo(t.dataset.yday); return; }
+  if (t.dataset.ycat) { yearGo(null, t.dataset.ycat); return; }
   if (t.dataset.flow) { S.flow = t.dataset.flow; S.period = "all"; CHART_ANIM = true; renderOverview(); return; }
   if (t.dataset.ctype) {  // вид графика: столбцы / линия / кольцо
     S.ctype = t.dataset.ctype;

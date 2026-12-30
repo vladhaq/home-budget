@@ -162,6 +162,19 @@ def test_price_agreeing_with_old_and_discount_beats_neighbour_bundle():
     assert d["conditions"] == ["нужен купон Lidl Plus (активировать в приложении)", "przy zakupie 3"]
 
 
+def test_price_agreeing_with_old_and_discount_beats_cheaper_neighbour_below():
+    """Под сыром (8,99, «было» 14,99, «−40%») — плашка «1 + 1 gratis» и ценник 3,49 другого товара: самая низкая цена
+    карточки и чужая «1 + 1» не берутся."""
+    hit = block(241, 283, 320, 380, "TESTOWY\nSer w plastrach\n1 kg\n* cena przed obniżką/\ncena poza promocją:\n"
+                                    "14,99/opak.")
+    page = page_of(hit, block(244, 382, 356, 428, "14,99*\n-40%"), block(241, 411, 321, 465, "8,99"),
+                   block(250, 467, 433, 555, "Aktywuj kupon\nTo wychodzi\nza opakowanie\n1 + 1 gratis"),
+                   block(350, 556, 420, 590, "3,49"))
+    d = L.build_deal(FLYER, "gazetka-test", 0, page, hit)
+    assert (d["price"], d["old_price"], d["discount"], d["approx"]) == (8.99, 14.99, 40, False)
+    assert d["printed"] and d["conditions"] == []
+
+
 def test_pack_size_inside_line_and_old_price_not_from_neighbour_description():
     """«Sześciosztuk, 6 x 1,5 L» — фасовка (11,34 сходится с «1 L = 1,26» × 9 л), «1 L = 1,26» — не фасовка; «было 1,99»
     из описания сока рядом — не у воды; «6 x 1,89 zł za butelkę» — условие."""
@@ -214,3 +227,18 @@ def test_old_format_index_read_again_and_history_rebuilt(monkeypatch, tmp_path):
     hist = L.load_json(L.HISTORY, {})
     assert "stara nazwa" not in hist and hist["inny"] == [{"slug": "inna", "price": 2.0}]
     assert [r["price"] for r in hist["testowa margaryna"]] == [8.49]
+
+
+def test_old_price_by_font_not_neighbours_big_price():
+    """Цена акции Lidl набрана своим шрифтом (LidlFontPrice), «было» («5,99*») — другим (LidlFontPro-Book): крупная
+    цена соседа в карточке — не «было». Без шрифтов (индекс старого формата) — по виду строк, как раньше."""
+    small, price, old = ["LidlFontCondPro-Book", 7], ["LidlFontPrice-Pt", 40], ["LidlFontPro-Book", 15]
+    desc = [20, 300, 120, 350, "TESTOWE\nCiastka owsiane\n200 g\nróżne rodzaje", [["LidlFontCondPro-Bold", 8]] * 2 + [small] * 2]
+    blocks = [desc, [20, 360, 70, 400, "4,99", [price]], [75, 360, 110, 375, "5,99*", [old]],
+              [125, 360, 175, 400, "6,99", [price]]]
+    page = {"w": 468, "h": 791, "blocks": blocks}
+    d = L.build_deal(FLYER, "gazetka-test", 0, page, desc)
+    assert (d["price"], d["old_price"], d["discount"]) == (4.99, 5.99, 17)
+    plain = {"w": 468, "h": 791, "blocks": [b[:5] for b in blocks]}
+    d = L.build_deal(FLYER, "gazetka-test", 0, plain, plain["blocks"][0])
+    assert (d["price"], d["old_price"]) == (4.99, 6.99)
